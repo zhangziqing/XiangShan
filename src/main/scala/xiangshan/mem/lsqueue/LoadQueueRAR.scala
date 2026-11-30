@@ -219,7 +219,7 @@ class LoadQueueRAR(implicit p: Parameters) extends XSModule
   }
   val reclaimMask = entries.camHitVec(canFree, freeKey)
   freeMaskVec := VecInit(reclaimMask)
-  entries.writeMask(reclaimMask, allocatedField, false.B)
+  entries.camWrite(canFree, freeKey, allocatedField, false.B)
 
   // if need replay revoke entry
   val lastCanAccept = GatedRegNext(acceptedVec)
@@ -261,7 +261,9 @@ class LoadQueueRAR(implicit p: Parameters) extends XSModule
   val releaseMatches = entries.camHitVec((entry: LoadQueueRAREntry, hash: UInt) =>
     entry.allocated && entry.paddr === hash, genPartialPAddr(release1Cycle.bits.paddr), release1Cycle.valid)
   val releasePending = RegNext(VecInit(releaseMatches))
-  entries.writeMask(releasePending.toSeq, releasedField, true.B)
+  releasePending.zipWithIndex.foreach { case (pending, index) =>
+    when(pending) { entries.writeField(index.U, releasedField, true.B) }
+  }
 
   io.lqFull := freeList.io.empty
 
