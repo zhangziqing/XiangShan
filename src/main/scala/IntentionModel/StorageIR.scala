@@ -50,6 +50,11 @@ final case class Operand(value: ValueId)
 final case class ResetSpec(signal: SignalRef, synchronous: Boolean, activeHigh: Boolean)
 sealed trait InitialState
 case object UnspecifiedInitialState extends InitialState
+/** Reset values are unsigned bit patterns at the selected scalar field's width. */
+final case class FieldInitialValue(path: Vector[FieldStep], value: BigInt)
+/** Omitted fields receive no reset assignment and retain their normal write behavior. */
+final case class FieldInitialState(fields: Vector[Vector[FieldInitialValue]]) extends InitialState
+/** Legacy packed encodings retained for replaying schema 1 through 4 descriptors. */
 final case class ConstantInitialState(bits: Vector[BigInt]) extends InitialState
 final case class MaskedInitialState(bits: Vector[BigInt], masks: Vector[BigInt]) extends InitialState
 
@@ -107,7 +112,7 @@ final case class StorageIR(
 )
 
 object StorageIR {
-  val CurrentVersion = 4
+  val CurrentVersion = 5
 }
 
 object StorageLayout {
@@ -211,9 +216,12 @@ object StorageIRCodec {
   implicit val operandRW: ReadWriter[Operand] = macroRW
   implicit val resetRW: ReadWriter[ResetSpec] = macroRW
   implicit val unspecifiedRW: ReadWriter[UnspecifiedInitialState.type] = macroRW
+  implicit val fieldInitialValueRW: ReadWriter[FieldInitialValue] = macroRW
+  implicit val fieldInitialRW: ReadWriter[FieldInitialState] = macroRW
   implicit val initialBitsRW: ReadWriter[ConstantInitialState] = macroRW
   implicit val maskedInitialRW: ReadWriter[MaskedInitialState] = macroRW
-  implicit val initialRW: ReadWriter[InitialState] = ReadWriter.merge(unspecifiedRW, initialBitsRW, maskedInitialRW)
+  implicit val initialRW: ReadWriter[InitialState] =
+    ReadWriter.merge(unspecifiedRW, fieldInitialRW, initialBitsRW, maskedInitialRW)
   implicit val anyMatchRW: ReadWriter[AnyMatch.type] = macroRW
   implicit val hitVecRW: ReadWriter[HitVector.type] = macroRW
   implicit val hitIdxRW: ReadWriter[HitIndices.type] = macroRW
@@ -255,6 +263,18 @@ object StorageIRCodec {
     def bits(value: BigInt, tpe: StorageType): Unit =
       require(value >= 0 && value <= StorageLayout.mask(StorageLayout.width(tpe)), "constant out of range")
     ir.initial match {
+      case FieldInitialState(entries) =>
+        require(ir.schemaVersion >= 5, "field reset assignments require schema 5")
+        require(entries.size == ir.entries, "initial state must describe every entry")
+        val leaves = ir.entry.leaves.map(leaf => leaf.path -> leaf).toMap
+        entries.foreach { fields =>
+          require(fields.map(_.path).distinct.size == fields.size, "duplicate reset field")
+          fields.foreach { field =>
+            val leaf = leaves.getOrElse(field.path,
+              throw new IllegalArgumentException("reset assignment must select a scalar entry field"))
+            bits(field.value, UIntType(leaf.width))
+          }
+        }
       case ConstantInitialState(values) =>
         require(values.size == ir.entries, "initial state must describe every entry")
         values.foreach(bits(_, ir.entry.shape))

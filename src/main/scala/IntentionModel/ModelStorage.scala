@@ -491,17 +491,8 @@ object StorageDPIEmitter {
     val storageModels = ordered.map { ir =>
       require(ir.entry.totalWidth <= 64, "DPI entry width must be at most 64 bits")
       require(ir.reset.synchronous && ir.reset.activeHigh, "DPI requires clock-sampled active-high reset semantics")
-      val initial = ir.initial match {
-        case ConstantInitialState(bits) =>
-          s"static const Model_${ir.id.value}::State initial_${ir.id.value}{{${bits.map(u).mkString(", ")}}};"
-        case MaskedInitialState(bits, masks) =>
-          s"static const Model_${ir.id.value}::State initial_${ir.id.value}{{${bits.map(u).mkString(", ")}}};\n" +
-            s"static const Model_${ir.id.value}::State reset_masks_${ir.id.value}{{${masks.map(u).mkString(", ")}}};"
-        case UnspecifiedInitialState => ""
-      }
       s"""using Model_${ir.id.value} = intention::StorageModel<${ir.entries}, ${ir.entry.totalWidth}>;
-         |static std::array<Model_${ir.id.value}, 2> storage_${ir.id.value};
-         |$initial""".stripMargin
+         |static std::array<Model_${ir.id.value}, 2> storage_${ir.id.value};""".stripMargin
     }.mkString("\n")
     val readFunctions = ordered.filter(_.operations.exists(_.isInstanceOf[ReadOp])).map { ir =>
       s"""extern "C" unsigned long long ${readName(ir.id)}(unsigned long long index, svBit epoch) {
@@ -534,17 +525,29 @@ object StorageDPIEmitter {
           s"($shifted & ${u(StorageLayout.mask(field.width))})"
         }
       }
-      val reset = ir.initial match {
-        case _: ConstantInitialState =>
-          s"if (${operand("reset")}) { next.reset(initial_${ir.id.value}); return; }"
-        case _: MaskedInitialState => ""
-        case UnspecifiedInitialState => "(void)inputs_0;"
+      def resetWrite(index: Int, offset: Int, width: Int, value: BigInt): String =
+        s"next.write<$offset, $width>(true, $index, ${u(value)});"
+      // Reset overrides ordered writes only for the explicitly initialized fields.
+      val resetWrites = ir.initial match {
+        case FieldInitialState(entries) => entries.zipWithIndex.flatMap { case (fields, index) =>
+          fields.map { field =>
+            val (_, offset, width) = StorageLayout.field(ir.entry, field.path)
+            resetWrite(index, offset, width, field.value)
+          }
+        }
+        case UnspecifiedInitialState => Vector.empty
+        // Historical descriptors lower here; new captures always preserve fields.
+        case ConstantInitialState(values) => values.zipWithIndex.map { case (value, index) =>
+          resetWrite(index, 0, ir.entry.totalWidth, value)
+        }
+        case MaskedInitialState(values, masks) => values.zip(masks).zipWithIndex.flatMap {
+          case ((value, mask), index) => (0 until ir.entry.totalWidth).collect {
+            case bit if mask.testBit(bit) => resetWrite(index, bit, 1, (value >> bit) & 1)
+          }
+        }
       }
-      val partialReset = ir.initial match {
-        case _: MaskedInitialState =>
-          s"if (${operand("reset")}) next.resetMasked(initial_${ir.id.value}, reset_masks_${ir.id.value});"
-        case _ => ""
-      }
+      val reset = if (resetWrites.isEmpty) "(void)inputs_0;" else
+        s"if (${operand("reset")}) {\n${resetWrites.mkString("\n")}\n}"
       val writeIndices = specs.zipWithIndex.map { case ((id, offset, width), i) => id -> (i, offset, width) }.toMap
       val writes = ir.operations.flatMap {
         case op if writeIndices.contains(op.id.value) =>
@@ -564,11 +567,10 @@ object StorageDPIEmitter {
       }.mkString("\n")
       s"""extern "C" void ${cycleName(ir.id)}(svBit epoch, $args) {
          |  auto &next = storage_${ir.id.value}[epoch == 0];
-         |  $reset
          |  const auto &current = storage_${ir.id.value}[epoch != 0];
          |  next = current;
          |  $writes
-         |  $partialReset
+         |  $reset
          |}""".stripMargin
     }.mkString("\n")
     s"""// Generated from storage IR. Do not edit.
