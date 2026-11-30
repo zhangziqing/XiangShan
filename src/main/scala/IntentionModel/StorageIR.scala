@@ -233,19 +233,18 @@ object StorageIRCodec {
   implicit val functionDefRW: ReadWriter[StorageFunctionDef] = macroRW
   implicit val irRW: ReadWriter[StorageIR] = macroRW
 
-  def encode(ir: StorageIR): String = { StorageIRValidation.validate(ir); write(ir, indent = 2) }
+  def encode(ir: StorageIR): String = write(ir, indent = 2)
   def decode(json: String): StorageIR = {
     val data = ujson.read(json)
     require(data.obj.get("expressions").forall(_.arr.isEmpty),
       "callback expression lowering is not implemented")
     val ir = read[StorageIR](data)
-    StorageIRValidation.validate(ir)
+    validateDecoded(ir)
     ir
   }
-}
 
-object StorageIRValidation {
-  def validate(ir: StorageIR): Unit = {
+  // Serialized descriptors bypass the typed capture API.
+  private def validateDecoded(ir: StorageIR): Unit = {
     require(ir.schemaVersion >= 1 && ir.schemaVersion <= StorageIR.CurrentVersion, "unsupported storage IR schema")
     require(ir.schemaVersion >= 2 || ir.functions.isEmpty, "schema 1 cannot contain functions")
     require(ir.id.value >= 0 && ir.entries > 0, "invalid storage identity or capacity")
@@ -302,9 +301,10 @@ object StorageIRValidation {
     }
     require(ir.operations.map(_.id).distinct.size == ir.operations.size, "duplicate operation ID")
     require(ir.operations.map(_.ordinal) == ir.operations.indices.toVector, "non-contiguous operation order")
-    val results = scala.collection.mutable.Set.empty[ValueId]
-    def result(id: ValueId, expected: StorageType): Unit = {
-      require(tpe(id) == expected && results.add(id), "invalid or multiply defined operation result")
+    val resultOwners = scala.collection.mutable.Map.empty[ValueId, OpId]
+    def result(owner: OpId, id: ValueId, expected: StorageType): Unit = {
+      require(tpe(id) == expected && resultOwners.put(id, owner).isEmpty,
+        "invalid or multiply defined operation result")
     }
     def guard(g: Operand): Unit = require(operand(g) == UIntType(1), "guard must be one bit")
     def index(i: Operand): Unit = require(operand(i).isInstanceOf[UIntType], "index must be unsigned")
@@ -317,7 +317,7 @@ object StorageIRValidation {
       require(op.source.column.forall(_ > 0), "invalid source column")
       op match {
         case ReadOp(id, _, i, r, _) =>
-          index(i); result(r, ir.entry.shape)
+          index(i); result(id, r, ir.entry.shape)
           require(values(r).binding match { case ReadResultValue(`id`, _) => true; case _ => false },
             "read result anchor mismatch")
         case WriteOp(_, _, g, i, v, _) => guard(g); index(i); require(operand(v) == ir.entry.shape)
@@ -329,54 +329,39 @@ object StorageIRValidation {
           masks.zipWithIndex.foreach { case (m, i) =>
             require(operand(m) == UIntType(math.min(64, ir.entries - i * 64)), "invalid mask word")
           }
-        case CamQueryOp(_, _, query, p, params, rs, _, enabled) =>
+        case CamQueryOp(id, _, query, p, params, rs, _, enabled) =>
           enabled.foreach(guard)
           require(enabled.isEmpty || (ir.schemaVersion >= 3 && (query == AnyMatch || query == HitVector)),
             "explicit enable requires a mask or scalar query in schema 3")
           require(function(p, params).output.shape == UIntType(1))
           query match {
-            case AnyMatch => require(ir.schemaVersion >= 3 && rs.size == 1); result(rs.head, UIntType(1))
-            case HitVector => require(rs.size == ir.entries); rs.foreach(result(_, UIntType(1)))
+            case AnyMatch => require(ir.schemaVersion >= 3 && rs.size == 1); result(id, rs.head, UIntType(1))
+            case HitVector => require(rs.size == ir.entries); rs.foreach(result(id, _, UIntType(1)))
             case HitIndices =>
               require(rs.size == ir.entries)
-              rs.foreach(result(_, UIntType(math.max(1, BigInt(ir.entries).bitLength))))
+              val indexType = UIntType(math.max(1, BigInt(ir.entries).bitLength))
+              rs.foreach(result(id, _, indexType))
             case ReadMatches(n) =>
               require(n > 0 && n <= ir.entries && rs.size == n * 2)
-              rs.grouped(2).foreach(pair => { result(pair(0), ir.entry.shape); result(pair(1), UIntType(1)) })
+              rs.grouped(2).foreach { pair =>
+                result(id, pair(0), ir.entry.shape)
+                result(id, pair(1), UIntType(1))
+              }
           }
         case CamWriteOp(_, _, g, p, params, path, v, _) =>
           guard(g); require(function(p, params).output.shape == UIntType(1)); require(operand(v) == field(path))
         case UpdateOp(_, _, g, transform, _) => guard(g); require(function(transform, Vector.empty).output.shape == ir.entry.shape)
-        case ForeachOp(_, _, transform, rs, _) =>
-          require(rs.size == ir.entries); rs.foreach(result(_, function(transform, Vector.empty).output.shape))
+        case ForeachOp(id, _, transform, rs, _) =>
+          require(rs.size == ir.entries)
+          val output = function(transform, Vector.empty).output.shape
+          rs.foreach(result(id, _, output))
       }
     }
-    val resultOwners = ir.operations.flatMap {
-      case op: ReadOp => Vector(op.result -> op.id)
-      case op: ForeachOp => op.results.map(_ -> op.id)
-      case op: CamQueryOp => op.results.map(_ -> op.id)
-      case _ => Vector.empty
-    }.toMap
     ir.values.foreach { v => v.binding match {
       case ReadResultValue(op, _) =>
-        require(results(v.id) && resultOwners.get(v.id).contains(op), "orphaned or mismatched result anchor")
+        require(resultOwners.get(v.id).contains(op), "orphaned or mismatched result anchor")
       case _ => ()
     } }
-  }
-
-  /** Explicit capability boundary of the first executable bridge. */
-  def requireDPI(ir: StorageIR): Unit = {
-    validate(ir)
-    require(ir.entry.totalWidth <= 64, "DPI entry width must be at most 64 bits")
-    require(ir.reset.synchronous && ir.reset.activeHigh, "DPI requires clock-sampled active-high reset semantics")
-    ir.functions.foreach(StorageFunctionCpp.function)
-    val types = ir.values.map(v => v.id -> v.tpe).toMap
-    ir.operations.foreach {
-      case ReadOp(_, _, i, _, _) => require(StorageLayout.width(types(i.value)) <= 64, "index exceeds 64 bits")
-      case WriteOp(_, _, _, i, _, _) => require(StorageLayout.width(types(i.value)) <= 64, "index exceeds 64 bits")
-      case WriteFieldOp(_, _, _, i, _, _, _) => require(StorageLayout.width(types(i.value)) <= 64, "index exceeds 64 bits")
-      case _ => ()
-    }
   }
 }
 
@@ -531,7 +516,6 @@ final class StorageIRBuilder(
       throw new IllegalArgumentException(s"function $fid has not been lowered"))).toVector
     val ir = StorageIR(StorageIR.CurrentVersion, id, Some(instancePath), entries, layout, clock, reset, initial,
       values, ops.toVector, functions)
-    StorageIRValidation.requireDPI(ir)
     sealedIR = Some(ir)
     captured.clear()
     ops.clear()

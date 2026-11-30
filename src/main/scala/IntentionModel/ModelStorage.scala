@@ -478,13 +478,19 @@ object StorageDPIEmitter {
   }
 
   def cpp(models: Vector[StorageIR]): String = {
-    models.foreach(StorageIRValidation.requireDPI)
+    val functions = functionDefinitions(models)
+    functions.foreach(StorageFunctionCpp.requireSignature)
+    cpp(models, functions.nonEmpty)
+  }
+
+  private def cpp(models: Vector[StorageIR], hasFunctions: Boolean): String = {
     require(models.map(_.id).distinct.size == models.size, "duplicate storage ID in executable")
     val ordered = models.sortBy(_.id.value)
-    val functions = functionDefinitions(models)
-    val functionInclude = if (functions.isEmpty) "" else "#include \"storage_functions.hpp\"\n#include \"storage_functions.inc\""
+    val functionInclude = if (hasFunctions) "#include \"storage_functions.hpp\"\n#include \"storage_functions.inc\"" else ""
     def u(bits: BigInt): String = s"UINT64_C(0x${bits.toString(16)})"
     val storageModels = ordered.map { ir =>
+      require(ir.entry.totalWidth <= 64, "DPI entry width must be at most 64 bits")
+      require(ir.reset.synchronous && ir.reset.activeHigh, "DPI requires clock-sampled active-high reset semantics")
       val initial = ir.initial match {
         case ConstantInitialState(bits) =>
           s"static const Model_${ir.id.value}::State initial_${ir.id.value}{{${bits.map(u).mkString(", ")}}};"
@@ -505,6 +511,8 @@ object StorageDPIEmitter {
     val readBatches = ordered.flatMap { ir =>
       val reads = ir.operations.collect { case r: ReadOp => r }
       if (reads.isEmpty) None else {
+        val types = ir.values.map(v => v.id -> v.tpe).toMap
+        reads.foreach(r => require(StorageLayout.width(types(r.index.value)) <= 64, "index exceeds 64 bits"))
         val args = reads.indices.map(i =>
           s", unsigned long long index_$i, unsigned long long *value_$i").mkString
         val outputs = reads.indices.map(i => s"*value_$i = storage_${ir.id.value}[epoch != 0].read(index_$i);").mkString("\n")
@@ -584,8 +592,8 @@ object StorageDPIEmitter {
   }
 
   def emit(models: Vector[StorageIR], directory: Path): Unit = {
-    val source = cpp(models)
     val functions = functionDefinitions(models)
+    val source = cpp(models, functions.nonEmpty)
     StorageFunctionArtifacts.emit(functions, directory, models)
     Files.createDirectories(directory)
     val stale = Files.newDirectoryStream(directory, "storage-*.json")
@@ -620,10 +628,10 @@ object StorageDescriptorMain {
       require(file.getFileName.toString == s"storage-${model.id.value}.json", "descriptor filename/ID mismatch")
     }
     val models = decoded.map(_._2).sortBy(_.id.value)
-    val expected = StorageDPIEmitter.cpp(models)
     val source = directory.resolve("storage_dpi.cpp")
     if (args(0) == "--check") {
-      require(new String(Files.readAllBytes(source), UTF_8) == expected, "generated Storage DPI C++ is stale")
+      require(new String(Files.readAllBytes(source), UTF_8) == StorageDPIEmitter.cpp(models),
+        "generated Storage DPI C++ is stale")
       println(s"Validated ${models.size} storage descriptors and generated DPI C++")
     } else {
       StorageDPIEmitter.emit(models, directory)
