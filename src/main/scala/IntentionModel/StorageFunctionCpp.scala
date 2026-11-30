@@ -7,10 +7,8 @@ object StorageFunctionCpp {
   def batchName(id: FunctionId): String = s"${name(id)}_batch"
   private[IntentionModel] val prefix = "VIntentionFunctions"
   private[IntentionModel] def port(id: FunctionId, member: String): String = s"function_${id.value}_$member"
-  private def mask(width: Int): String = {
-    require(width > 0 && width <= 64, "function arguments and result must fit in 64 bits")
+  private def mask(width: Int): String =
     s"UINT64_C(0x${((BigInt(1) << width) - 1).toString(16)})"
-  }
 
   private[IntentionModel] final case class Batch(
     name: String, entries: Int, functions: Vector[StorageFunctionDef]
@@ -31,11 +29,13 @@ object StorageFunctionCpp {
     Batch(group, members.map(_._2).max, members.map(_._3).sortBy(_.id.value))
   }
 
-  def function(f: StorageFunctionDef): String = function(f, Batch(s"function_${f.id.value}", 1, Vector(f)))
+  private[IntentionModel] def requireSignature(f: StorageFunctionDef): Unit = {
+    require(f.id.value >= 0 && f.inputs.nonEmpty, "invalid function identity or signature")
+    require((f.inputs :+ f.output).forall(l => l.totalWidth > 0 && l.totalWidth <= 64),
+      "function arguments and result must fit in 64 bits")
+  }
 
   private def function(f: StorageFunctionDef, batch: Batch): String = {
-    require(f.id.value >= 0 && f.inputs.nonEmpty, "invalid function identity or signature")
-    f.inputs.foreach(layout => mask(layout.totalWidth))
     val parameters = f.inputs.indices.drop(1).map(i => s", std::uint64_t argument_$i").mkString
     val arguments = f.inputs.indices.drop(1).map(i => s", argument_$i").mkString
     val assignments = f.inputs.indices.drop(1).map { i =>
@@ -72,6 +72,7 @@ object StorageFunctionCpp {
   private[IntentionModel] def header(batches: Vector[Batch]): String = {
     val functions = batches.flatMap(_.functions)
     require(functions.map(_.id).distinct.size == functions.size, "duplicate function ID")
+    functions.foreach(requireSignature)
     s"""// Generated pure combinational functions. Do not edit.
        |#pragma once
        |#include <array>
