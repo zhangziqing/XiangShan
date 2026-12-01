@@ -80,9 +80,9 @@ class StorageFunctionPhase extends Phase {
     functions.foreach { a =>
       val module = modules(a.module).asInstanceOf[firrtl.ir.Module]
       val original = firrtl.ir.Circuit(firrtl.ir.NoInfo, Seq(module), module.name).serialize
-      val systemVerilog = StorageFunctionCompiler(module, annotations)
+      StorageFunctionCompiler.validate(module)
       a.session.recordFunction(StorageFunctionDef(a.id, a.module, a.source,
-        a.inputs, a.output, a.inputClasses, a.outputClass, original, systemVerilog))
+        a.inputs, a.output, a.inputClasses, a.outputClass, original))
     }
     annotations.flatMap {
       case _: StorageFunctionCaptureAnnotation => Seq.empty

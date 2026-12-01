@@ -4,9 +4,8 @@ package IntentionModel
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import scala.jdk.CollectionConverters._
-import scala.sys.process.{Process, ProcessLogger}
 
-/** Replay captured circuits through the standard CIRCT and Verilator compilers. */
+/** Replay captured circuits through the pinned CIRCT C++ compiler. */
 object StorageFunctionArtifacts {
   private def remove(path: Path): Unit = if (Files.exists(path)) {
     val files = Files.walk(path)
@@ -16,6 +15,9 @@ object StorageFunctionArtifacts {
 
   def emit(functions: Vector[StorageFunctionDef], directory: Path): Unit = {
     val header = StorageFunctionCpp.header(functions)
+    val ordered = functions.sortBy(_.id.value)
+    // Finish compilation before replacing any artifacts from an earlier successful run.
+    val compiled = ordered.map(f => f -> StorageFunctionCompiler.fromChirrtl(f.chirrtl))
     Files.createDirectories(directory)
     val keep = functions.map(_.id.value.toString).toSet
     val generated = """function-([0-9]+)\.(json|chirrtl\.fir|lowered\.fir)""".r
@@ -26,39 +28,20 @@ object StorageFunctionArtifacts {
     }} finally stream.close()
     def write(name: String, value: String): Unit =
       Files.write(directory.resolve(name), value.getBytes(UTF_8))
-    val ordered = functions.sortBy(_.id.value)
     ordered.foreach(f => write(s"function-${f.id.value}.chirrtl.fir", f.chirrtl))
     val output = directory.resolve("storage_functions")
     remove(output)
     Files.deleteIfExists(directory.resolve("bits.hpp"))
+    Seq("storage_functions.sv", "storage_functions.inc")
+      .foreach(name => Files.deleteIfExists(directory.resolve(name)))
     if (functions.nonEmpty) {
-      val bodies = ordered.map(f => if (f.systemVerilog.nonEmpty) f.systemVerilog
-        else StorageFunctionCompiler.fromChirrtl(f.chirrtl)).mkString("\n")
-      write("storage_functions.sv", bodies)
-      val sources = ordered.flatMap { f =>
-        val compiled = output.resolve(StorageFunctionCpp.directory(f.id))
-        Files.createDirectories(compiled)
-        val log = new java.lang.StringBuffer
-        val status = Process(Seq("verilator", "--cc", "--no-timing", "--threads", "1",
-          "--prefix", StorageFunctionCpp.prefix(f.id), "--top-module", f.module,
-          "--Mdir", compiled.toAbsolutePath.toString, directory.resolve("storage_functions.sv").toAbsolutePath.toString))
-          .!(ProcessLogger(line => log.append(line).append('\n'), line => log.append(line).append('\n')))
-        require(status == 0, s"Verilator failed for Storage function ${f.id.value}:\n$log")
-        val files = Files.newDirectoryStream(compiled, "*.cpp")
-        try files.iterator().asScala.toVector.sortBy(_.getFileName.toString).map { file =>
-          // Multiple scalar models share the DPI translation unit, so use ordinary headers.
-          val prefix = StorageFunctionCpp.prefix(f.id)
-          val source = new String(Files.readAllBytes(file), UTF_8)
-          val includes = s"#include \"${prefix}__Syms.h\"\n#include \"$prefix.h\""
-          Files.write(file, source.replace(s"#include \"${prefix}__pch.h\"", includes).getBytes(UTF_8))
-          s"#include \"${directory.relativize(file).toString}\""
-        } finally files.close()
+      Files.createDirectories(output)
+      compiled.foreach { case (f, source) =>
+        Files.write(output.resolve(StorageFunctionCpp.fileName(f.id)), source.getBytes(UTF_8))
       }
       write("storage_functions.hpp", header)
-      write("storage_functions.inc", sources.mkString("\n") + "\n")
     } else {
-      Seq("storage_functions.hpp", "storage_functions.inc", "storage_functions.sv")
-        .foreach(name => Files.deleteIfExists(directory.resolve(name)))
+      Files.deleteIfExists(directory.resolve("storage_functions.hpp"))
     }
   }
 }

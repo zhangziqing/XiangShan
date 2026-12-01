@@ -443,7 +443,7 @@ object StorageDPIEmitter {
   private def cpp(models: Vector[StorageIR], hasFunctions: Boolean): String = {
     require(models.map(_.id).distinct.size == models.size, "duplicate storage ID in executable")
     val ordered = models.sortBy(_.id.value)
-    val functionInclude = if (hasFunctions) "#include \"storage_functions.hpp\"\n#include \"storage_functions.inc\"" else ""
+    val functionInclude = if (hasFunctions) "#include \"storage_functions.hpp\"" else ""
     def u(bits: BigInt): String = s"UINT64_C(0x${bits.toString(16)})"
     val storageModels = ordered.map { ir =>
       require(ir.entry.totalWidth <= 64, "DPI entry width must be at most 64 bits")
