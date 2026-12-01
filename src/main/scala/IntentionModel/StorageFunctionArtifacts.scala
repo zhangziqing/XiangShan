@@ -15,7 +15,6 @@ object StorageFunctionArtifacts {
   }
 
   def emit(functions: Vector[StorageFunctionDef], directory: Path, models: Vector[StorageIR] = Vector.empty): Unit = {
-    import StorageIRJson._
     val batches = StorageFunctionCpp.batches(functions, models)
     val header = StorageFunctionCpp.header(batches)
     Files.createDirectories(directory)
@@ -23,16 +22,13 @@ object StorageFunctionArtifacts {
     val generated = """function-([0-9]+)\.(json|chirrtl\.fir|lowered\.fir)""".r
     val stream = Files.newDirectoryStream(directory, "function-*")
     try stream.iterator().asScala.foreach { path => path.getFileName.toString match {
-      case generated(id, suffix) if !keep(id) || suffix == "lowered.fir" => Files.delete(path)
+      case generated(id, suffix) if !keep(id) || suffix != "chirrtl.fir" => Files.delete(path)
       case _ => ()
     }} finally stream.close()
     def write(name: String, value: String): Unit =
       Files.write(directory.resolve(name), value.getBytes(UTF_8))
     val ordered = functions.sortBy(_.id.value)
-    ordered.foreach { f =>
-      write(s"function-${f.id.value}.json", upickle.default.write(f, indent = 2))
-      write(s"function-${f.id.value}.chirrtl.fir", f.chirrtl)
-    }
+    ordered.foreach(f => write(s"function-${f.id.value}.chirrtl.fir", f.chirrtl))
     val output = directory.resolve("storage_functions")
     remove(output)
     Files.deleteIfExists(directory.resolve("bits.hpp"))
