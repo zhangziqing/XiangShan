@@ -36,19 +36,6 @@ class LoadQueueRAREntry(implicit p: Parameters) extends XSBundle {
   val lqIdx = new LqPtr
 }
 
-class LoadQueueRARFreeKey(implicit p: Parameters) extends XSBundle {
-  val wb = new LqPtr
-  val redirectRob = new RobPtr
-  val redirectValid = Bool()
-  val flushItself = Bool()
-}
-
-class LoadQueueRARQueryKey(implicit p: Parameters) extends XSBundle {
-  val robIdx = new RobPtr
-  val paddr = UInt(16.W)
-  val tso = Bool()
-}
-
 class LoadQueueRAR(implicit p: Parameters) extends XSModule
   with IntentionCallback
   with HasDCacheParameters
@@ -206,20 +193,17 @@ class LoadQueueRAR(implicit p: Parameters) extends XSModule
   val freeMaskVec = Wire(Vec(LoadQueueRARSize, Bool()))
 
   // Reclaim and report exactly the same current-state matches to FreeList.
-  val freeKey = Wire(new LoadQueueRARFreeKey)
-  freeKey.wb := io.ldWbPtr
-  freeKey.redirectRob := io.redirect.bits.robIdx
-  freeKey.redirectValid := io.redirect.valid
-  freeKey.flushItself := io.redirect.bits.flushItself()
-  val canFree = (entry: LoadQueueRAREntry, key: LoadQueueRARFreeKey) => {
-    val deqNotBlock = !isBefore(key.wb, entry.lqIdx)
-    val needFlush = key.redirectValid &&
-      ((key.flushItself && entry.robIdx === key.redirectRob) || isAfter(entry.robIdx, key.redirectRob))
+  val freeArgs = (io.ldWbPtr, io.redirect.bits.robIdx, io.redirect.valid, io.redirect.bits.flushItself())
+  val canFree = (entry: LoadQueueRAREntry, args: (LqPtr, RobPtr, Bool, Bool)) => {
+    val (wb, redirectRob, redirectValid, flushItself) = args
+    val deqNotBlock = !isBefore(wb, entry.lqIdx)
+    val needFlush = redirectValid &&
+      ((flushItself && entry.robIdx === redirectRob) || isAfter(entry.robIdx, redirectRob))
     entry.allocated && (deqNotBlock || needFlush)
   }
-  val reclaimMask = entries.camHitVec(canFree, freeKey)
+  val reclaimMask = entries.camHitVec(canFree, freeArgs)
   freeMaskVec := VecInit(reclaimMask)
-  entries.camWrite(canFree, freeKey, allocatedField, false.B)
+  entries.camWrite(canFree, freeArgs, allocatedField, false.B)
 
   // if need replay revoke entry
   val lastCanAccept = GatedRegNext(acceptedVec)
@@ -243,14 +227,13 @@ class LoadQueueRAR(implicit p: Parameters) extends XSModule
   // 1. Physical address match by CAM port, or we're in TSO mode
   // 2. release or nc_with_data is set.
   // 3. Younger than current load instruction.
-  for ((query, w) <- io.query.zipWithIndex) {
-    val key = Wire(new LoadQueueRARQueryKey)
-    key.robIdx := query.req.bits.uop.robIdx
-    key.paddr := genPartialPAddr(query.req.bits.paddr)
-    key.tso := io.csrCtrl.tso_enable
-    val violation = entries.camAny((entry: LoadQueueRAREntry, key: LoadQueueRARQueryKey) =>
+  for (query <- io.query) {
+    val queryArgs = (query.req.bits.uop.robIdx, genPartialPAddr(query.req.bits.paddr), io.csrCtrl.tso_enable)
+    val violation = entries.camAny((entry: LoadQueueRAREntry, args: (RobPtr, UInt, Bool)) => {
+      val (robIdx, paddr, tso) = args
       entry.allocated && entry.released &&
-        (key.tso || entry.paddr === key.paddr) && isAfter(entry.robIdx, key.robIdx), key, query.req.valid)
+        (tso || entry.paddr === paddr) && isAfter(entry.robIdx, robIdx)
+    }, queryArgs, query.req.valid)
     query.resp.valid := RegNext(query.req.valid)
     // OR commutes with this common register enable, including invalid-cycle hold.
     query.resp.bits.rep_frm_fetch := RegEnable(violation, query.req.valid)
