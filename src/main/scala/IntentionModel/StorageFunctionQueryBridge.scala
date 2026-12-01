@@ -5,13 +5,19 @@ import chisel3._
 import chisel3.util.HasBlackBoxInline
 import scala.collection.immutable.ListMap
 
+private[IntentionModel] final case class StorageQueryField(width: Int, offset: Int) {
+  def end: Int = offset + width
+  def word: Int = offset / 64
+  def shift: Int = offset % 64
+}
+
 /** Result words cross the boundary packed; individual values never straddle a word. */
 private[IntentionModel] final case class StorageQueryPacking(widths: Vector[Int]) {
   private var next = 0
-  val fields: Vector[StorageCycleField] = widths.zipWithIndex.map { case (width, i) =>
+  val fields: Vector[StorageQueryField] = widths.map { width =>
     require(width > 0 && width <= 64, "query result width must be in 1..64")
     if (next % 64 + width > 64) next += 64 - next % 64
-    val field = StorageCycleField(s"value_$i", width, next)
+    val field = StorageQueryField(width, next)
     next = field.end
     field
   }

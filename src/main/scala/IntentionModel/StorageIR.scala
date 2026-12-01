@@ -9,7 +9,6 @@ import firrtl.options.Unserializable
 import firrtl.options.{Dependency, Phase}
 import firrtl.stage.FirrtlCircuitAnnotation
 import scala.collection.mutable.ArrayBuffer
-import upickle.default.{ReadWriter, macroRW, read, write}
 import utils.QueueModel.FieldOf
 
 final case class StorageId(value: Long)
@@ -50,7 +49,10 @@ final case class Operand(value: ValueId)
 final case class ResetSpec(signal: SignalRef, synchronous: Boolean, activeHigh: Boolean)
 sealed trait InitialState
 case object UnspecifiedInitialState extends InitialState
-final case class ConstantInitialState(bits: Vector[BigInt]) extends InitialState
+/** Reset values are unsigned bit patterns at the selected scalar field's width. */
+final case class FieldInitialValue(path: Vector[FieldStep], value: BigInt)
+/** Omitted fields receive no reset assignment and retain their normal write behavior. */
+final case class FieldInitialState(fields: Vector[Vector[FieldInitialValue]]) extends InitialState
 
 sealed trait StorageOp { def id: OpId; def ordinal: Int; def source: SourceLoc }
 final case class ReadOp(
@@ -65,12 +67,14 @@ final case class WriteFieldOp(
 ) extends StorageOp
 
 sealed trait CamQuery
+case object AnyMatch extends CamQuery
 case object HitVector extends CamQuery
 case object HitIndices extends CamQuery
 final case class ReadMatches(maxHits: Int) extends CamQuery
 final case class CamQueryOp(
   id: OpId, ordinal: Int, query: CamQuery, predicate: FunctionId,
-  params: Vector[Operand], results: Vector[ValueId], source: SourceLoc
+  params: Vector[Operand], results: Vector[ValueId], source: SourceLoc,
+  enabled: Option[Operand] = None
 ) extends StorageOp
 final case class CamWriteOp(
   id: OpId, ordinal: Int, guard: Operand, predicate: FunctionId,
@@ -99,7 +103,7 @@ final case class StorageIR(
 )
 
 object StorageIR {
-  val CurrentVersion = 4
+  val CurrentVersion = 5
 }
 
 object StorageLayout {
@@ -175,185 +179,6 @@ object StorageLayout {
   }
 
   def mask(width: Int): BigInt = { require(width > 0); (BigInt(1) << width) - 1 }
-}
-
-/** Versioned JSON; BigInt fields use decimal strings, without Double rounding. */
-object StorageIRCodec {
-  implicit val bigIntRW: ReadWriter[BigInt] = upickle.default.readwriter[String].bimap(_.toString, BigInt(_))
-  implicit val storageIdRW: ReadWriter[StorageId] = macroRW
-  implicit val opIdRW: ReadWriter[OpId] = macroRW
-  implicit val valueIdRW: ReadWriter[ValueId] = macroRW
-  implicit val sourceRW: ReadWriter[SourceLoc] = macroRW
-  implicit val uintRW: ReadWriter[UIntType] = macroRW
-  implicit val sintRW: ReadWriter[SIntType] = macroRW
-  implicit lazy val bundleRW: ReadWriter[BundleType] = macroRW
-  implicit lazy val vecRW: ReadWriter[VecType] = macroRW
-  implicit lazy val typeRW: ReadWriter[StorageType] = ReadWriter.merge(uintRW, sintRW, bundleRW, vecRW)
-  implicit val fieldRW: ReadWriter[BundleField] = macroRW
-  implicit val elementRW: ReadWriter[VecElement] = macroRW
-  implicit val stepRW: ReadWriter[FieldStep] = ReadWriter.merge(fieldRW, elementRW)
-  implicit val leafRW: ReadWriter[LeafLayout] = macroRW
-  implicit val layoutRW: ReadWriter[EntryLayout] = macroRW
-  implicit val signalRW: ReadWriter[SignalRef] = macroRW
-  implicit val signalValueRW: ReadWriter[SignalValue] = macroRW
-  implicit val constantRW: ReadWriter[ConstantValue] = macroRW
-  implicit val readResultRW: ReadWriter[ReadResultValue] = macroRW
-  implicit val bindingRW: ReadWriter[ValueBinding] = ReadWriter.merge(signalValueRW, constantRW, readResultRW)
-  implicit val valueRW: ReadWriter[StorageValue] = macroRW
-  implicit val operandRW: ReadWriter[Operand] = macroRW
-  implicit val resetRW: ReadWriter[ResetSpec] = macroRW
-  implicit val unspecifiedRW: ReadWriter[UnspecifiedInitialState.type] = macroRW
-  implicit val initialBitsRW: ReadWriter[ConstantInitialState] = macroRW
-  implicit val initialRW: ReadWriter[InitialState] = ReadWriter.merge(unspecifiedRW, initialBitsRW)
-  implicit val hitVecRW: ReadWriter[HitVector.type] = macroRW
-  implicit val hitIdxRW: ReadWriter[HitIndices.type] = macroRW
-  implicit val matchesRW: ReadWriter[ReadMatches] = macroRW
-  implicit val queryRW: ReadWriter[CamQuery] = ReadWriter.merge(hitVecRW, hitIdxRW, matchesRW)
-  implicit val readRW: ReadWriter[ReadOp] = macroRW
-  implicit val writeRW: ReadWriter[WriteOp] = macroRW
-  implicit val writeFieldRW: ReadWriter[WriteFieldOp] = macroRW
-  implicit val functionIdRW: ReadWriter[FunctionId] = macroRW
-  implicit val camQueryRW: ReadWriter[CamQueryOp] = macroRW
-  implicit val camWriteRW: ReadWriter[CamWriteOp] = macroRW
-  implicit val updateRW: ReadWriter[UpdateOp] = macroRW
-  implicit val foreachRW: ReadWriter[ForeachOp] = macroRW
-  implicit val opRW: ReadWriter[StorageOp] =
-    ReadWriter.merge(readRW, writeRW, writeFieldRW, camQueryRW, camWriteRW, updateRW, foreachRW)
-  implicit val functionDefRW: ReadWriter[StorageFunctionDef] = macroRW
-  implicit val irRW: ReadWriter[StorageIR] = macroRW
-
-  def encode(ir: StorageIR): String = { StorageIRValidation.validate(ir); write(ir, indent = 2) }
-  def decode(json: String): StorageIR = {
-    val data = ujson.read(json)
-    require(data.obj.get("expressions").forall(_.arr.isEmpty),
-      "callback expression lowering is not implemented")
-    val ir = read[StorageIR](data)
-    StorageIRValidation.validate(ir)
-    ir
-  }
-}
-
-object StorageIRValidation {
-  def validate(ir: StorageIR): Unit = {
-    require(Set(1, 2, StorageIR.CurrentVersion)(ir.schemaVersion), "unsupported storage IR schema")
-    require(ir.schemaVersion >= 2 || ir.functions.isEmpty, "schema 1 cannot contain functions")
-    require(ir.id.value >= 0 && ir.entries > 0, "invalid storage identity or capacity")
-    require(ir.entry == StorageLayout(ir.entry.shape), "inconsistent entry layout or packing")
-    require(ir.clock.target.nonEmpty && ir.clock.tpe == UIntType(1), "invalid clock reference")
-    require(ir.reset.signal.target.nonEmpty && ir.reset.signal.tpe == UIntType(1), "invalid reset reference")
-    require(ir.instancePath.forall(_.nonEmpty), "empty instance path")
-    def bits(value: BigInt, tpe: StorageType): Unit =
-      require(value >= 0 && value <= StorageLayout.mask(StorageLayout.width(tpe)), "constant out of range")
-    ir.initial match {
-      case ConstantInitialState(values) =>
-        require(values.size == ir.entries, "initial state must describe every entry")
-        values.foreach(bits(_, ir.entry.shape))
-      case UnspecifiedInitialState => ()
-    }
-    require(ir.values.map(_.id).distinct.size == ir.values.size, "duplicate value ID")
-    require(ir.values.forall(_.id.value >= 0), "negative value ID")
-    val values = ir.values.map(v => v.id -> v).toMap
-    def tpe(id: ValueId): StorageType = values.getOrElse(id,
-      throw new IllegalArgumentException(s"unresolved value $id")).tpe
-    def operand(op: Operand): StorageType = tpe(op.value)
-    def signal(ref: SignalRef, expected: StorageType): Unit =
-      require(ref.target.nonEmpty && (ref.tpe == expected ||
-        ref.tpe == UIntType(StorageLayout.width(expected))), "invalid signal binding")
-    ir.values.foreach { v =>
-      StorageLayout.width(v.tpe)
-      v.binding match {
-        case ConstantValue(b) => bits(b, v.tpe)
-        case SignalValue(s) => signal(s, v.tpe)
-        case ReadResultValue(_, s) => signal(s, v.tpe)
-      }
-    }
-    require(ir.functions.map(_.id).distinct.size == ir.functions.size, "duplicate function ID")
-    ir.functions.foreach { f =>
-      require(f.id.value >= 0 && f.module.nonEmpty && f.chirrtl.nonEmpty,
-        "invalid function identity or body")
-      require(f.inputs.nonEmpty && f.inputClasses.size == f.inputs.size && f.inputClasses.forall(_.nonEmpty) && f.outputClass.nonEmpty,
-        "invalid function capture metadata")
-      require(f.source.file.nonEmpty && f.source.line > 0 && f.source.column.forall(_ > 0), "invalid function source")
-      (f.inputs :+ f.output).foreach(l => require(l == StorageLayout(l.shape), "invalid function layout"))
-    }
-    val functions = ir.functions.map(f => f.id -> f).toMap
-    def function(id: FunctionId, params: Vector[Operand]): StorageFunctionDef = {
-      val f = functions.getOrElse(id, throw new IllegalArgumentException(s"unresolved function $id"))
-      require(f.inputs.map(_.shape) == Vector(ir.entry.shape) ++ params.map(operand), "function signature mismatch")
-      f
-    }
-    require(ir.operations.map(_.id).distinct.size == ir.operations.size, "duplicate operation ID")
-    require(ir.operations.map(_.ordinal) == ir.operations.indices.toVector, "non-contiguous operation order")
-    val results = scala.collection.mutable.Set.empty[ValueId]
-    def result(id: ValueId, expected: StorageType): Unit = {
-      require(tpe(id) == expected && results.add(id), "invalid or multiply defined operation result")
-    }
-    def guard(g: Operand): Unit = require(operand(g) == UIntType(1), "guard must be one bit")
-    def index(i: Operand): Unit = require(operand(i).isInstanceOf[UIntType], "index must be unsigned")
-    def field(path: Option[Vector[FieldStep]]): StorageType = path match {
-      case Some(p) => require(p.nonEmpty, "field writes must select a member"); StorageLayout.field(ir.entry, p)._1
-      case None => ir.entry.shape
-    }
-    ir.operations.foreach { op =>
-      require(op.id.value >= 0 && op.source.file.nonEmpty && op.source.line > 0, "invalid operation metadata")
-      require(op.source.column.forall(_ > 0), "invalid source column")
-      op match {
-        case ReadOp(id, _, i, r, _) =>
-          index(i); result(r, ir.entry.shape)
-          require(values(r).binding match { case ReadResultValue(`id`, _) => true; case _ => false },
-            "read result anchor mismatch")
-        case WriteOp(_, _, g, i, v, _) => guard(g); index(i); require(operand(v) == ir.entry.shape)
-        case WriteFieldOp(_, _, g, i, p, v, _) => guard(g); index(i); require(operand(v) == field(Some(p)))
-        case CamQueryOp(_, _, query, p, params, rs, _) =>
-          require(function(p, params).output.shape == UIntType(1))
-          query match {
-            case HitVector => require(rs.size == ir.entries); rs.foreach(result(_, UIntType(1)))
-            case HitIndices =>
-              require(rs.size == ir.entries)
-              rs.foreach(result(_, UIntType(math.max(1, BigInt(ir.entries).bitLength))))
-            case ReadMatches(n) =>
-              require(n > 0 && n <= ir.entries && rs.size == n * 2)
-              rs.grouped(2).foreach(pair => { result(pair(0), ir.entry.shape); result(pair(1), UIntType(1)) })
-          }
-        case CamWriteOp(_, _, g, p, params, path, v, _) =>
-          guard(g); require(function(p, params).output.shape == UIntType(1)); require(operand(v) == field(path))
-        case UpdateOp(_, _, g, transform, _) => guard(g); require(function(transform, Vector.empty).output.shape == ir.entry.shape)
-        case ForeachOp(_, _, transform, rs, _) =>
-          require(rs.size == ir.entries); rs.foreach(result(_, function(transform, Vector.empty).output.shape))
-      }
-    }
-    val resultOwners = ir.operations.flatMap {
-      case op: ReadOp => Vector(op.result -> op.id)
-      case op: ForeachOp => op.results.map(_ -> op.id)
-      case op: CamQueryOp => op.results.map(_ -> op.id)
-      case _ => Vector.empty
-    }.toMap
-    ir.values.foreach { v => v.binding match {
-      case ReadResultValue(op, _) =>
-        require(results(v.id) && resultOwners.get(v.id).contains(op), "orphaned or mismatched result anchor")
-      case _ => ()
-    } }
-  }
-
-  /** Explicit capability boundary of the first executable bridge. */
-  def requireDPI(ir: StorageIR): Unit = {
-    validate(ir)
-    require(ir.entry.totalWidth <= 64, "DPI entry width must be at most 64 bits")
-    require(ir.reset.synchronous && ir.reset.activeHigh, "DPI requires clock-sampled active-high reset semantics")
-    ir.functions.foreach(StorageFunctionCpp.function)
-    ir.operations.foreach {
-      case _: UpdateOp | _: CamWriteOp =>
-        throw new IllegalArgumentException("update/camWrite DPI lowering is not implemented")
-      case _ => ()
-    }
-    val types = ir.values.map(v => v.id -> v.tpe).toMap
-    ir.operations.foreach {
-      case ReadOp(_, _, i, _, _) => require(StorageLayout.width(types(i.value)) <= 64, "index exceeds 64 bits")
-      case WriteOp(_, _, _, i, _, _) => require(StorageLayout.width(types(i.value)) <= 64, "index exceeds 64 bits")
-      case WriteFieldOp(_, _, _, i, _, _, _) => require(StorageLayout.width(types(i.value)) <= 64, "index exceeds 64 bits")
-      case _ => ()
-    }
-  }
 }
 
 /** Stage consumes these exact capture anchors before calling firtool. */
@@ -460,11 +285,11 @@ final class StorageIRBuilder(
   }
   private[IntentionModel] def camQuery(
     query: CamQuery, function: FunctionId, params: Vector[ValueId],
-    results: Vector[(Data, StorageType)], source: SourceLoc
+    results: Vector[(Data, StorageType)], source: SourceLoc, enabled: Option[ValueId] = None
   ): Unit = {
     val op = nextOp
     val ids = results.map { case (data, tpe) => capture(data, tpe, Some(op)) }
-    ops += CamQueryOp(op, ops.size, query, function, params.map(Operand), ids, source)
+    ops += CamQueryOp(op, ops.size, query, function, params.map(Operand), ids, source, enabled.map(Operand))
   }
   private[IntentionModel] def camWrite(
     function: FunctionId, guard: ValueId, params: Vector[ValueId], path: Option[Vector[FieldStep]],
@@ -501,7 +326,6 @@ final class StorageIRBuilder(
       throw new IllegalArgumentException(s"function $fid has not been lowered"))).toVector
     val ir = StorageIR(StorageIR.CurrentVersion, id, Some(instancePath), entries, layout, clock, reset, initial,
       values, ops.toVector, functions)
-    StorageIRValidation.requireDPI(ir)
     sealedIR = Some(ir)
     captured.clear()
     ops.clear()
