@@ -498,11 +498,11 @@ object StorageDPIEmitter {
         case op if writeIndices.contains(op.id.value) =>
           val (i, offset, width) = writeIndices(op.id.value)
           Some(s"next.write<$offset, $width>(guard_$i != 0, index_$i, value_$i);")
-        case op: UpdateOp => Some(s"next.update(current, function_guard_${op.id.value} != 0, ${StorageFunctionCpp.batchName(op.transform)}{});")
+        case op: UpdateOp => Some(s"next.update(current, function_guard_${op.id.value} != 0, ${StorageFunctionCpp.name(op.transform)});")
         case op: CamWriteOp =>
           val (_, offset, width) = op.fieldPath.map(StorageLayout.field(ir.entry, _)).getOrElse((ir.entry.shape, 0, ir.entry.totalWidth))
           val params = op.params.indices.map(i => s", function_parameter_${op.id.value}_$i").mkString
-          Some(s"next.camWrite<$offset, $width>(current, function_guard_${op.id.value} != 0, function_value_${op.id.value}, ${StorageFunctionCpp.batchName(op.predicate)}{}$params);")
+          Some(s"next.camWrite<$offset, $width>(current, function_guard_${op.id.value} != 0, function_value_${op.id.value}, ${StorageFunctionCpp.name(op.predicate)}$params);")
         case _ => None
       }.mkString("\n")
       s"""extern "C" void ${cycleName(ir.id)}(svBit epoch$args) {
@@ -536,7 +536,7 @@ object StorageDPIEmitter {
   def emit(models: Vector[StorageIR], directory: Path): Unit = {
     val functions = functionDefinitions(models)
     val source = cpp(models, functions.nonEmpty)
-    StorageFunctionArtifacts.emit(functions, directory, models)
+    StorageFunctionArtifacts.emit(functions, directory)
     Files.createDirectories(directory)
     val stale = Files.newDirectoryStream(directory, "storage-*.json")
     try {
