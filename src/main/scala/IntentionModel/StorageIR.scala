@@ -235,12 +235,12 @@ final class StorageIRBuilder(
   private val functionIds = ArrayBuffer.empty[FunctionId]
 
   private[IntentionModel] def function[T <: Data, R <: Data](
-    makeInput: () => T, makeParam: Option[() => Data],
-    callback: (T, Option[Data]) => R, normalize: Option[() => R], source: SourceLoc
+    makeInput: () => T, makeParams: Vector[() => Data],
+    callback: (T, Vector[Data]) => R, normalize: Option[() => R], source: SourceLoc
   )(implicit session: StorageIRSession): (FunctionId, R) = {
     open()
     val fid = session.allocateFunction()
-    val module = chisel3.Module(new StorageFunctionModule(fid, makeInput, makeParam,
+    val module = chisel3.Module(new StorageFunctionModule(fid, makeInput, makeParams,
       callback, normalize, source, session))
     module.arguments.foreach(_ := 0.U)
     functionIds += fid
