@@ -575,7 +575,8 @@ object StorageDescriptorMain {
     if (args(0) == "--check") {
       require(new String(Files.readAllBytes(source), UTF_8) == StorageDPIEmitter.cpp(models),
         "generated Storage DPI C++ is stale")
-      println(s"Validated ${models.size} storage descriptors and generated DPI C++")
+      StorageFunctionArtifacts.check(StorageDPIEmitter.functionDefinitions(models), directory)
+      println(s"Validated ${models.size} storage descriptors, generated DPI C++ and function artifacts")
     } else {
       StorageDPIEmitter.emit(models, directory)
       println(s"Generated DPI C++ from ${models.size} storage descriptors")
