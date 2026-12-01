@@ -49,8 +49,10 @@ final case class Operand(value: ValueId)
 final case class ResetSpec(signal: SignalRef, synchronous: Boolean, activeHigh: Boolean)
 sealed trait InitialState
 case object UnspecifiedInitialState extends InitialState
-final case class ConstantInitialState(bits: Vector[BigInt]) extends InitialState
-final case class MaskedInitialState(bits: Vector[BigInt], masks: Vector[BigInt]) extends InitialState
+/** Reset values are unsigned bit patterns at the selected scalar field's width. */
+final case class FieldInitialValue(path: Vector[FieldStep], value: BigInt)
+/** Omitted fields receive no reset assignment and retain their normal write behavior. */
+final case class FieldInitialState(fields: Vector[Vector[FieldInitialValue]]) extends InitialState
 
 sealed trait StorageOp { def id: OpId; def ordinal: Int; def source: SourceLoc }
 final case class ReadOp(
@@ -101,7 +103,7 @@ final case class StorageIR(
 )
 
 object StorageIR {
-  val CurrentVersion = 4
+  val CurrentVersion = 5
 }
 
 object StorageLayout {
