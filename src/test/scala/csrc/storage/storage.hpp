@@ -35,10 +35,14 @@ public:
     for (std::size_t i = 0; i < Entries; ++i)
       state_[i] = static_cast<Entry>((state_[i] & ~masks[i]) | (initial[i] & masks[i]));
   }
+  template<class Function, class Consumer, class... Parameters>
+  void foreachInto(Function function, Consumer consume, Parameters... parameters) const {
+    for (std::size_t i = 0; i < Entries; ++i) consume(i, function(read(i), parameters...));
+  }
   template<class Function>
   std::array<std::uint64_t, Entries> foreach(Function function) const {
     std::array<std::uint64_t, Entries> result{};
-    for (std::size_t i = 0; i < Entries; ++i) result[i] = function(read(i));
+    foreachInto(function, [&](std::size_t i, std::uint64_t value) { result[i] = value; });
     return result;
   }
   template<class Function>
@@ -66,13 +70,17 @@ public:
       result[i / 64] |= std::uint64_t(predicate(read(i), parameters...) != 0) << (i % 64);
     return result;
   }
+  template<class Predicate, class Consumer, class... Parameters>
+  void camHitIdxInto(Predicate predicate, Consumer consume, Parameters... parameters) const {
+    std::size_t rank = 0;
+    for (std::size_t i = 0; i < Entries; ++i)
+      if (predicate(read(i), parameters...) != 0) consume(rank++, i);
+    while (rank < Entries) consume(rank++, Entries);
+  }
   template<class Predicate, class... Parameters>
   std::array<std::uint64_t, Entries> camHitIdx(Predicate predicate, Parameters... parameters) const {
     std::array<std::uint64_t, Entries> result{};
-    result.fill(Entries);
-    std::size_t rank = 0;
-    for (std::size_t i = 0; i < Entries; ++i)
-      if (predicate(read(i), parameters...) != 0) result[rank++] = i;
+    camHitIdxInto(predicate, [&](std::size_t rank, std::uint64_t index) { result[rank] = index; }, parameters...);
     return result;
   }
   template<std::size_t MaxHits> struct Matches {
@@ -80,16 +88,25 @@ public:
     std::array<bool, MaxHits> hits{};
     bool overflow = false;
   };
-  template<std::size_t MaxHits, class Predicate, class... Parameters>
-  Matches<MaxHits> camRead(Predicate predicate, Parameters... parameters) const {
+  template<std::size_t MaxHits, class Predicate, class Consumer, class... Parameters>
+  bool camReadInto(Predicate predicate, Consumer consume, Parameters... parameters) const {
     static_assert(MaxHits > 0 && MaxHits <= Entries, "invalid CAM hit bound");
-    Matches<MaxHits> result;
+    bool overflow = false;
     std::size_t rank = 0;
     for (std::size_t i = 0; i < Entries; ++i) {
       if (predicate(read(i), parameters...) == 0) continue;
-      if (rank == MaxHits) { result.overflow = true; continue; }
-      result.values[rank] = read(i); result.hits[rank] = true; ++rank;
+      if (rank == MaxHits) { overflow = true; continue; }
+      consume(rank++, read(i), true);
     }
+    while (rank < MaxHits) consume(rank++, 0, false);
+    return overflow;
+  }
+  template<std::size_t MaxHits, class Predicate, class... Parameters>
+  Matches<MaxHits> camRead(Predicate predicate, Parameters... parameters) const {
+    Matches<MaxHits> result;
+    result.overflow = camReadInto<MaxHits>(predicate, [&](std::size_t rank, std::uint64_t value, bool hit) {
+      result.values[rank] = value; result.hits[rank] = hit;
+    }, parameters...);
     return result;
   }
   template<unsigned Offset, unsigned FieldWidth, class Predicate, class... Parameters>
