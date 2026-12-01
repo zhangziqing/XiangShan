@@ -15,7 +15,7 @@ object StorageFunctionArtifacts {
   }
 
   def emit(functions: Vector[StorageFunctionDef], directory: Path, models: Vector[StorageIR] = Vector.empty): Unit = {
-    import StorageIRCodec._
+    import StorageIRJson._
     val batches = StorageFunctionCpp.batches(functions, models)
     val header = StorageFunctionCpp.header(batches)
     Files.createDirectories(directory)
