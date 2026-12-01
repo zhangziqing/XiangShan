@@ -545,14 +545,14 @@ object StorageDPIEmitter {
       while (iterator.hasNext) {
         val file = iterator.next()
         if (!keep(file.getFileName.toString)) {
-          val old = StorageIRCodec.decode(new String(Files.readAllBytes(file), UTF_8))
+          val old = StorageIRJson.decode(new String(Files.readAllBytes(file), UTF_8))
           require(file.getFileName.toString == s"storage-${old.id.value}.json", "unexpected descriptor filename")
           Files.delete(file)
         }
       }
     } finally stale.close()
     models.foreach(ir => Files.write(directory.resolve(s"storage-${ir.id.value}.json"),
-      StorageIRCodec.encode(ir).getBytes(UTF_8)))
+      StorageIRJson.encode(ir).getBytes(UTF_8)))
     Files.write(directory.resolve("storage_dpi.cpp"), source.getBytes(UTF_8))
   }
 }
@@ -565,7 +565,7 @@ object StorageDescriptorMain {
     val directory = Paths.get(args(1))
     val stream = Files.newDirectoryStream(directory, "storage-*.json")
     val files = try stream.iterator().asScala.toVector.sortBy(_.getFileName.toString) finally stream.close()
-    val decoded = files.map(file => file -> StorageIRCodec.decode(new String(Files.readAllBytes(file), UTF_8)))
+    val decoded = files.map(file => file -> StorageIRJson.decode(new String(Files.readAllBytes(file), UTF_8)))
     decoded.foreach { case (file, model) =>
       require(file.getFileName.toString == s"storage-${model.id.value}.json", "descriptor filename/ID mismatch")
     }
