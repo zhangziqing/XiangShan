@@ -34,22 +34,22 @@ private[IntentionModel] final case class StorageFunctionCaptureAnnotation(
   * Data object survives in the sealed function definition.
   */
 private[IntentionModel] class StorageFunctionModule[T <: Data, R <: Data](
-  id: FunctionId, makeInput: () => T, makeParam: Option[() => Data],
-  callback: (T, Option[Data]) => R, normalize: Option[() => R],
+  id: FunctionId, makeInput: () => T, makeParams: Vector[() => Data],
+  callback: (T, Vector[Data]) => R, normalize: Option[() => R],
   source: SourceLoc, session: StorageIRSession
 ) extends RawModule {
   override def desiredName: String = s"StorageFunction_${id.value}"
   private val prototype = makeInput()
-  private val parameter = makeParam.map(_())
-  private val prototypes = Vector(prototype) ++ parameter.toVector
+  private val parameters = makeParams.map(_())
+  private val prototypes = prototype +: parameters
   private val layouts = prototypes.map(StorageLayout.fromData)
   require(layouts.forall(_.totalWidth <= 64), "function inputs must fit in 64 bits")
   val arguments: Vector[UInt] = layouts.zipWithIndex.map { case (layout, i) =>
     IO(Input(UInt(layout.totalWidth.W))).suggestName(s"argument_$i")
   }
   private val input = arguments.head.asTypeOf(prototype)
-  private val param = parameter.map(p => arguments(1).asTypeOf(p))
-  private val raw = callback(input.readOnly, param.map(_.readOnly))
+  private val params = arguments.tail.zip(parameters).map { case (argument, p) => argument.asTypeOf(p).readOnly }
+  private val raw = callback(input.readOnly, params)
   private val normalized = normalize.map { make =>
     val value = Wire(make())
     value := raw

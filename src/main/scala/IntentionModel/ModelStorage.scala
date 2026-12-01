@@ -117,18 +117,30 @@ class ModelStorage[T <: Data](
 
   private def predicate[P](
     f: (T, P) => Bool, param: P, location: SourceLoc
-  ): (FunctionId, Vector[ValueId]) = param match {
-    case data: Data =>
-      val paramLayout = StorageLayout.fromData(data)
-      val (fid, _) = builder.function(() => gen.cloneType, Some(() => data.cloneType),
-        (entry: T, p: Option[Data]) => f(entry, p.get.asInstanceOf[P]), None, location)
-      val value = capture(data.asUInt, paramLayout.totalWidth, paramLayout.shape)
-      (fid, Vector(value))
-    case _: Int | _: Long | _: Short | _: Byte | _: Boolean | _: Char | _: String | _: BigInt | () =>
-      val (fid, _) = builder.function(() => gen.cloneType, None,
-        (entry: T, _: Option[Data]) => f(entry, param), None, location)
-      (fid, Vector.empty)
-    case _ => throw new IllegalArgumentException("CAM parameter must be Data or an immutable Scala scalar")
+  ): (FunctionId, Vector[ValueId]) = {
+    def capturePredicate(inputs: Vector[Data])(rebuild: Vector[Data] => P): (FunctionId, Vector[ValueId]) = {
+      val (fid, _) = builder.function(() => gen.cloneType, inputs.map(data => () => data.cloneType),
+        (entry: T, args: Vector[Data]) => f(entry, rebuild(args)), None, location)
+      val values = inputs.map { data =>
+        val paramLayout = StorageLayout.fromData(data)
+        capture(data.asUInt, paramLayout.totalWidth, paramLayout.shape)
+      }
+      (fid, values)
+    }
+    param match {
+      case data: Data => capturePredicate(Vector(data))(_.head.asInstanceOf[P])
+      case tuple: Product if tuple.getClass.getName == s"scala.Tuple${tuple.productArity}" =>
+        val inputs = tuple.productIterator.map {
+          case data: Data => data
+          case _ => throw new IllegalArgumentException("CAM tuple elements must be Chisel Data")
+        }.toVector
+        // Rebuild the Scala 2 tuple from the callback's own input ports at elaboration.
+        val constructor = tuple.getClass.getConstructor(Vector.fill(inputs.size)(classOf[Object]): _*)
+        capturePredicate(inputs)(args => constructor.newInstance(args: _*).asInstanceOf[P])
+      case _: Int | _: Long | _: Short | _: Byte | _: Boolean | _: Char | _: String | _: BigInt | () =>
+        capturePredicate(Vector.empty)(_ => param)
+      case _ => throw new IllegalArgumentException("CAM parameter must be Data, a tuple of Data, or an immutable Scala scalar")
+    }
   }
   private def queryFunction(
     function: FunctionId, params: Vector[ValueId], types: Vector[StorageType],
@@ -148,15 +160,15 @@ class ModelStorage[T <: Data](
     context()
     val location = source
     val guard = capture(when.cond.asUInt, 1, UIntType(1))
-    val (fid, _) = builder.function(() => gen.cloneType, None,
-      (entry: T, _: Option[Data]) => f(entry), Some(() => gen.cloneType), location)
+    val (fid, _) = builder.function(() => gen.cloneType, Vector.empty,
+      (entry: T, _: Vector[Data]) => f(entry), Some(() => gen.cloneType), location)
     builder.update(guard, fid, location)
   }
   override final def foreach[A <: Data](f: T => A): Seq[A] = {
     context()
     val location = source
-    val (fid, prototype) = builder.function(() => gen.cloneType, None,
-      (entry: T, _: Option[Data]) => f(entry), None, location)
+    val (fid, prototype) = builder.function(() => gen.cloneType, Vector.empty,
+      (entry: T, _: Vector[Data]) => f(entry), None, location)
     val tpe = StorageLayout.fromData(prototype).shape
     val results = queryFunction(fid, Vector.empty, Vector.fill(entries)(tpe))
     builder.foreach(fid, results.map(x => x: Data), tpe, location)
