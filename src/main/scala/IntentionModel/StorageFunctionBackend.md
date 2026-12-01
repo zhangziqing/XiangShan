@@ -10,6 +10,11 @@ remain in the software runtime.
 The backend is developed in `zhangziqing/circt` from the `firtool-1.62.1` baseline:
 CIRCT commit `ba60dced20cae0ff5e9553bf5f530853c9534995`, with LLVM gitlink
 `3dbac2c007c114a720300d2a4d79abe9ca1351e7`.
+The verified exporter revision is
+`41ecfa8a5c8f49e93b477e8c974afe5487cc886a`, reporting
+`CIRCT firtool-1.62.1-4-g41ecfa8`. The acceptance executable has SHA-256
+`038a8e8a87d498d74e503735eac87c44ef98157d3e40671c82def27ea9243bf1`;
+rebuilds may have different binary hashes and must record their own provenance.
 Set `INTENTION_FUNCTION_FIRTOOL` to the patched
 executable. Without this override, the existing Chisel firtool resolver selects
 the executable. A stock binary without the C++ output mode fails explicitly.
