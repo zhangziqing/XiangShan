@@ -211,10 +211,10 @@ class ModelStorage[T <: Data](
   owner.registerIntentionCallback(() => {
     val ports = builder.writes
     val widths = ports.map(port => builder.data(port.index).getWidth -> builder.data(port.value).getWidth)
-    val callbackInputs = StorageCyclePacking.callbackOperands(builder.operations)
+    val callbackInputs = StorageDPIEmitter.callbackOperands(builder.operations)
     val extraWidths = callbackInputs.map { case (name, value) => name -> builder.data(value).getWidth }
     val cycle = Module(new StorageCycleBridge(builder.id, widths, initial != UnspecifiedInitialState,
-      extraWidths, StorageCyclePacking.callbackGuards(builder.operations)))
+      extraWidths, StorageDPIEmitter.callbackGuards(builder.operations)))
     callbackInputs.foreach { case (name, value) => connections += cycle.io.extra(name) -> builder.data(value) }
     cycle.io.clock := clock
     // Preserve the source reset type; only the co-sim bridge samples its level.
@@ -320,63 +320,6 @@ private[IntentionModel] class StorageReadBatchBridge(width: Int, storageId: Stor
        |""".stripMargin)
 }
 
-final case class StorageCycleField(name: String, width: Int, offset: Int) {
-  def end: Int = offset + width
-  def word: Int = offset / 64
-  def shift: Int = offset % 64
-}
-
-/** Fixed operand layout shared by the SV sampler and generated C++ decoder.
-  * Fields never cross a 64-bit DPI word; padding is always zero.
-  */
-final case class StorageCyclePacking(
-  writeWidths: Vector[(Int, Int)], extraWidths: Vector[(String, Int)] = Vector.empty
-) {
-  val fields: Vector[StorageCycleField] = {
-    val widths = Vector("reset" -> 1) ++ writeWidths.zipWithIndex.flatMap { case ((index, value), i) =>
-      Vector(s"guard_$i" -> 1, s"index_$i" -> index, s"value_$i" -> value)
-    }
-    val allWidths = widths ++ extraWidths
-    require(allWidths.map(_._1).distinct.size == allWidths.size, "duplicate cycle field")
-    var next = 0
-    allWidths.map { case (name, width) =>
-      require(width > 0 && width <= 64, "cycle operand width must be in 1..64")
-      if (next % 64 + width > 64) next += 64 - next % 64
-      val field = StorageCycleField(name, width, next)
-      next = field.end
-      field
-    }
-  }
-  val totalWidth: Int = fields.last.end
-  val words: Int = (totalWidth + 63) / 64
-  def field(name: String): StorageCycleField = fields.find(_.name == name).get
-}
-
-object StorageCyclePacking {
-  /** The same named operands feed the SV bridge and C++ decoder. */
-  def callbackOperands(operations: Vector[StorageOp]): Vector[(String, ValueId)] = operations.flatMap {
-    case UpdateOp(id, _, guard, _, _) => Vector(s"function_guard_${id.value}" -> guard.value)
-    case CamWriteOp(id, _, guard, _, params, _, value, _) =>
-      Vector(s"function_guard_${id.value}" -> guard.value) ++
-        params.zipWithIndex.map { case (p, i) => s"function_parameter_${id.value}_$i" -> p.value } :+
-        (s"function_value_${id.value}" -> value.value)
-    case _ => Vector.empty
-  }
-  def callbackGuards(operations: Vector[StorageOp]): Vector[String] = operations.collect {
-    case op: UpdateOp => s"function_guard_${op.id.value}"
-    case op: CamWriteOp => s"function_guard_${op.id.value}"
-  }
-  def fromIR(ir: StorageIR): StorageCyclePacking = {
-    val types = ir.values.map(v => v.id -> v.tpe).toMap
-    def widths(index: Operand, value: Operand): (Int, Int) =
-      StorageLayout.width(types(index.value)) -> StorageLayout.width(types(value.value))
-    StorageCyclePacking(ir.operations.collect {
-      case WriteOp(_, _, _, index, value, _) => widths(index, value)
-      case WriteFieldOp(_, _, _, index, _, value, _) => widths(index, value)
-    }, callbackOperands(ir.operations).map { case (name, value) => name -> StorageLayout.width(types(value)) })
-  }
-}
-
 class StorageCycleIO(widths: Vector[(Int, Int)], extras: Vector[(String, Int)] = Vector.empty) extends Record {
   val elements = ListMap((Seq(
     "clock" -> Input(Clock()), "reset" -> Input(Bool()),
@@ -402,42 +345,35 @@ class StorageCycleBridge(
   extras: Vector[(String, Int)] = Vector.empty, extraGuards: Vector[String] = Vector.empty
 )
   extends BlackBox with HasBlackBoxInline {
-  private val packing = StorageCyclePacking(widths, extras)
   override def desiredName: String = s"StorageCycleBridge_${storageId.value}"
   val io = IO(new StorageCycleIO(widths, extras))
-  private val args = (0 until packing.words).map(i => s"input longint unsigned inputs_$i").mkString(", ")
+  private val arguments = StorageDPIEmitter.cycleArguments(widths, extras)
+  private val args = arguments.map { case (name, width) =>
+    val tpe = if (width == 1) "bit" else "longint unsigned"
+    s", input $tpe $name"
+  }.mkString
+  private val inputs = arguments.map { case (name, width) =>
+    if (width == 1) s", $name" else s", 64'($name)"
+  }.mkString
   private val active = {
     val events = (if (initialized) Seq("reset") else Seq.empty) ++ widths.indices.map(i => s"guard_$i") ++ extraGuards
     if (events.isEmpty) "1'b0" else events.mkString(" || ")
   }
-  private val packed = {
-    var previous = 0
-    packing.fields.flatMap { field =>
-      val padding = if (field.offset > previous) Seq(s"${field.offset - previous}'d0") else Seq.empty
-      previous = field.end
-      padding :+ field.name
-    }.reverse.mkString("{", ", ", "}")
-  }
-  private val inputs = (0 until packing.words).map { i =>
-    val high = math.min((i + 1) * 64, packing.totalWidth) - 1
-    s"64'(cycle_inputs[$high:${i * 64}])"
-  }.mkString(", ")
-  private val svPorts = widths.zipWithIndex.map { case ((index, value), i) =>
-    s", input guard_$i, input [${index - 1}:0] index_$i, input [${value - 1}:0] value_$i"
-  }.mkString + extras.map { case (name, width) => s", input [${width - 1}:0] $name" }.mkString
+  private val svPorts = arguments.tail.map { case (name, width) =>
+    if (width == 1) s", input $name" else s", input [${width - 1}:0] $name"
+  }.mkString
   setInline(s"$desiredName.sv",
     s"""module $desiredName(
        |  input clock, input reset,
        |  output bit epoch$svPorts
        |);
-       |  import "DPI-C" function void ${StorageDPIEmitter.cycleName(storageId)}(input bit epoch, $args);
-       |  wire [${packing.totalWidth - 1}:0] cycle_inputs = $packed;
+       |  import "DPI-C" function void ${StorageDPIEmitter.cycleName(storageId)}(input bit epoch$args);
        |  initial begin
        |    epoch = 0;
        |  end
        |  always @(posedge clock) begin
        |    if ($active) begin
-       |      ${StorageDPIEmitter.cycleName(storageId)}(epoch, $inputs);
+       |      ${StorageDPIEmitter.cycleName(storageId)}(epoch$inputs);
        |      epoch <= ~epoch;
        |    end
        |  end
@@ -450,6 +386,35 @@ object StorageDPIEmitter {
   def readName(id: StorageId): String = s"intention_storage_read_${id.value}"
   def readBatchName(id: StorageId): String = s"intention_storage_read_batch_${id.value}"
   def cycleName(id: StorageId): String = s"intention_storage_cycle_${id.value}"
+
+  /** Keep the direct DPI argument order and widths identical in SV and C++. */
+  private[IntentionModel] def cycleArguments(
+    writes: Vector[(Int, Int)], extras: Vector[(String, Int)]
+  ): Vector[(String, Int)] = {
+    val arguments = Vector("reset" -> 1) ++ writes.zipWithIndex.flatMap { case ((index, value), i) =>
+      Vector(s"guard_$i" -> 1, s"index_$i" -> index, s"value_$i" -> value)
+    } ++ extras
+    require(arguments.map(_._1).distinct.size == arguments.size, "duplicate cycle argument")
+    require(arguments.forall { case (_, width) => width > 0 && width <= 64 },
+      "cycle operand width must be in 1..64")
+    arguments
+  }
+
+  private[IntentionModel] def callbackOperands(operations: Vector[StorageOp]): Vector[(String, ValueId)] =
+    operations.flatMap {
+      case UpdateOp(id, _, guard, _, _) => Vector(s"function_guard_${id.value}" -> guard.value)
+      case CamWriteOp(id, _, guard, _, params, _, value, _) =>
+        Vector(s"function_guard_${id.value}" -> guard.value) ++
+          params.zipWithIndex.map { case (p, i) => s"function_parameter_${id.value}_$i" -> p.value } :+
+          (s"function_value_${id.value}" -> value.value)
+      case _ => Vector.empty
+    }
+
+  private[IntentionModel] def callbackGuards(operations: Vector[StorageOp]): Vector[String] = operations.collect {
+    case op: UpdateOp => s"function_guard_${op.id.value}"
+    case op: CamWriteOp => s"function_guard_${op.id.value}"
+  }
+
   def writeSpecs(ir: StorageIR): Vector[(Int, Int, Int)] = ir.operations.collect {
     case WriteOp(id, _, _, _, _, _) => (id.value, 0, ir.entry.totalWidth)
     case WriteFieldOp(id, _, _, _, path, _, _) =>
@@ -494,17 +459,17 @@ object StorageDPIEmitter {
     }.mkString("\n")
     val cycleFunctions = ordered.map { ir =>
       val specs = writeSpecs(ir)
-      val packing = StorageCyclePacking.fromIR(ir)
-      val args = (0 until packing.words).map(i => s"unsigned long long inputs_$i").mkString(", ")
-      def operand(name: String): String = {
-        val field = packing.field(name)
-        val word = s"inputs_${field.word}"
-        if (field.width == 64) word
-        else {
-          val shifted = if (field.shift == 0) word else s"($word >> ${field.shift})"
-          s"($shifted & ${u(StorageLayout.mask(field.width))})"
-        }
+      val types = ir.values.map(v => v.id -> v.tpe).toMap
+      def width(id: ValueId): Int = StorageLayout.width(types(id))
+      val writeWidths = ir.operations.collect {
+        case WriteOp(_, _, _, index, value, _) => width(index.value) -> width(value.value)
+        case WriteFieldOp(_, _, _, index, _, value, _) => width(index.value) -> width(value.value)
       }
+      val extras = callbackOperands(ir.operations).map { case (name, value) => name -> width(value) }
+      val args = cycleArguments(writeWidths, extras).map { case (name, width) =>
+        val tpe = if (width == 1) "svBit" else "unsigned long long"
+        s", $tpe $name"
+      }.mkString
       def resetWrite(index: Int, offset: Int, width: Int, value: BigInt): String =
         s"next.write<$offset, $width>(true, $index, ${u(value)});"
       // Reset overrides ordered writes only for the explicitly initialized fields.
@@ -526,21 +491,21 @@ object StorageDPIEmitter {
           }
         }
       }
-      val reset = if (resetWrites.isEmpty) "(void)inputs_0;" else
-        s"if (${operand("reset")}) {\n${resetWrites.mkString("\n")}\n}"
+      val reset = if (resetWrites.isEmpty) "(void)reset;" else
+        s"if (reset != 0) {\n${resetWrites.mkString("\n")}\n}"
       val writeIndices = specs.zipWithIndex.map { case ((id, offset, width), i) => id -> (i, offset, width) }.toMap
       val writes = ir.operations.flatMap {
         case op if writeIndices.contains(op.id.value) =>
           val (i, offset, width) = writeIndices(op.id.value)
-          Some(s"next.write<$offset, $width>(${operand(s"guard_$i")} != 0, ${operand(s"index_$i")}, ${operand(s"value_$i")});")
-        case op: UpdateOp => Some(s"next.update(current, ${operand(s"function_guard_${op.id.value}")} != 0, ${StorageFunctionCpp.batchName(op.transform)}{});")
+          Some(s"next.write<$offset, $width>(guard_$i != 0, index_$i, value_$i);")
+        case op: UpdateOp => Some(s"next.update(current, function_guard_${op.id.value} != 0, ${StorageFunctionCpp.batchName(op.transform)}{});")
         case op: CamWriteOp =>
           val (_, offset, width) = op.fieldPath.map(StorageLayout.field(ir.entry, _)).getOrElse((ir.entry.shape, 0, ir.entry.totalWidth))
-          val params = op.params.indices.map(i => s", ${operand(s"function_parameter_${op.id.value}_$i")}").mkString
-          Some(s"next.camWrite<$offset, $width>(current, ${operand(s"function_guard_${op.id.value}")} != 0, ${operand(s"function_value_${op.id.value}")}, ${StorageFunctionCpp.batchName(op.predicate)}{}$params);")
+          val params = op.params.indices.map(i => s", function_parameter_${op.id.value}_$i").mkString
+          Some(s"next.camWrite<$offset, $width>(current, function_guard_${op.id.value} != 0, function_value_${op.id.value}, ${StorageFunctionCpp.batchName(op.predicate)}{}$params);")
         case _ => None
       }.mkString("\n")
-      s"""extern "C" void ${cycleName(ir.id)}(svBit epoch, $args) {
+      s"""extern "C" void ${cycleName(ir.id)}(svBit epoch$args) {
          |  auto &next = storage_${ir.id.value}[epoch == 0];
          |  const auto &current = storage_${ir.id.value}[epoch != 0];
          |  next = current;
