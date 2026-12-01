@@ -66,7 +66,18 @@ DPI integration and Storage cycle behavior against RegStorage. Such fixtures do
 not verify FIRRTL-to-C++ lowering. Compiler acceptance requires actual generated
 functions, independent differential checks and the supported-subset diagnostics.
 
-The final LoadQueueRAR corpus is pending the user's merge notification. Pin its
-merged revision and configuration before extracting the acceptance functions and
-running complete LoadQueueRAR cycle comparisons. Earlier RAR sources and reports
-are supporting material, not acceptance evidence for that pending revision.
+The complete LoadQueueRAR acceptance baseline is merged revision
+`6641ad8ca2ae9441d707824eea5f7f90241e152d` on `review/queue-storage-base`.
+The verified configuration has 72 RAR entries, three load lanes, ROB size 160,
+LQ size 72, 48-bit physical addresses and eight write banks. Its six captured
+functions compile through the actual C++ backend.
+
+RegStorage RTL, the original scalar Verilator callbacks and generated C++
+callbacks agree across two fixed 65,536-cycle traces, checking all request-ready,
+response-valid, violation and full outputs before and after each clock edge.
+The first four cycles of unspecified startup pipeline state are excluded from
+each trace, leaving 131,064 checked cycles and 262,128 sampled output comparisons
+per implementation. The traffic covers release, TSO, revoke, pointer wrap,
+redirect/enqueue collisions, reset with active inputs and concurrent retirement
+and allocation. This validates the complete standalone RAR under that
+configuration and traffic; it does not establish whole-core equivalence.
