@@ -53,9 +53,6 @@ case object UnspecifiedInitialState extends InitialState
 final case class FieldInitialValue(path: Vector[FieldStep], value: BigInt)
 /** Omitted fields receive no reset assignment and retain their normal write behavior. */
 final case class FieldInitialState(fields: Vector[Vector[FieldInitialValue]]) extends InitialState
-/** Legacy packed encodings retained for replaying schema 1 through 4 descriptors. */
-final case class ConstantInitialState(bits: Vector[BigInt]) extends InitialState
-final case class MaskedInitialState(bits: Vector[BigInt], masks: Vector[BigInt]) extends InitialState
 
 sealed trait StorageOp { def id: OpId; def ordinal: Int; def source: SourceLoc }
 final case class ReadOp(

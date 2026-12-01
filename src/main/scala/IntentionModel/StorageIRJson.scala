@@ -31,10 +31,7 @@ object StorageIRJson {
   implicit val unspecifiedRW: ReadWriter[UnspecifiedInitialState.type] = macroRW
   implicit val fieldInitialValueRW: ReadWriter[FieldInitialValue] = macroRW
   implicit val fieldInitialRW: ReadWriter[FieldInitialState] = macroRW
-  implicit val initialBitsRW: ReadWriter[ConstantInitialState] = macroRW
-  implicit val maskedInitialRW: ReadWriter[MaskedInitialState] = macroRW
-  implicit val initialRW: ReadWriter[InitialState] =
-    ReadWriter.merge(unspecifiedRW, fieldInitialRW, initialBitsRW, maskedInitialRW)
+  implicit val initialRW: ReadWriter[InitialState] = ReadWriter.merge(unspecifiedRW, fieldInitialRW)
   implicit val anyMatchRW: ReadWriter[AnyMatch.type] = macroRW
   implicit val hitVecRW: ReadWriter[HitVector.type] = macroRW
   implicit val hitIdxRW: ReadWriter[HitIndices.type] = macroRW
@@ -54,6 +51,7 @@ object StorageIRJson {
   implicit val irRW: ReadWriter[StorageIR] = macroRW
 
   def encode(ir: StorageIR): String = write(ir, indent = 2)
+  private[IntentionModel] def readId(json: String): StorageId = read[StorageId](ujson.read(json)("id"))
   def decode(json: String): StorageIR = {
     val data = ujson.read(json)
     require(data.obj.get("expressions").forall(_.arr.isEmpty),
@@ -86,16 +84,6 @@ object StorageIRJson {
               throw new IllegalArgumentException("reset assignment must select a scalar entry field"))
             bits(field.value, UIntType(leaf.width))
           }
-        }
-      case ConstantInitialState(values) =>
-        require(values.size == ir.entries, "initial state must describe every entry")
-        values.foreach(bits(_, ir.entry.shape))
-      case MaskedInitialState(values, masks) =>
-        require(ir.schemaVersion >= 3, "masked reset requires schema 3")
-        require(values.size == ir.entries && masks.size == ir.entries, "reset must describe every entry")
-        values.zip(masks).foreach { case (value, mask) =>
-          bits(value, ir.entry.shape); bits(mask, ir.entry.shape)
-          require((value & ~mask) == 0, "initial bits outside reset coverage")
         }
       case UnspecifiedInitialState => ()
     }

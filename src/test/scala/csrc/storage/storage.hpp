@@ -27,14 +27,6 @@ public:
   std::uint64_t read(std::uint64_t index) const {
     return index < Entries ? state_[static_cast<std::size_t>(index)] : 0;
   }
-  void reset(const State &initial) {
-    for (std::size_t i = 0; i < Entries; ++i)
-      state_[i] = static_cast<Entry>(initial[i] & mask(Width));
-  }
-  void resetMasked(const State &initial, const State &masks) {
-    for (std::size_t i = 0; i < Entries; ++i)
-      state_[i] = static_cast<Entry>((state_[i] & ~masks[i]) | (initial[i] & masks[i]));
-  }
   template<class Function, class Consumer, class... Parameters>
   void foreachInto(Function function, Consumer consume, Parameters... parameters) const {
     for (std::size_t i = 0; i < Entries; ++i) consume(i, function(read(i), parameters...));

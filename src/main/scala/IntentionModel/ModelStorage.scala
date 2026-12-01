@@ -470,26 +470,15 @@ object StorageDPIEmitter {
         val tpe = if (width == 1) "svBit" else "unsigned long long"
         s", $tpe $name"
       }.mkString
-      def resetWrite(index: Int, offset: Int, width: Int, value: BigInt): String =
-        s"next.write<$offset, $width>(true, $index, ${u(value)});"
       // Reset overrides ordered writes only for the explicitly initialized fields.
       val resetWrites = ir.initial match {
         case FieldInitialState(entries) => entries.zipWithIndex.flatMap { case (fields, index) =>
           fields.map { field =>
             val (_, offset, width) = StorageLayout.field(ir.entry, field.path)
-            resetWrite(index, offset, width, field.value)
+            s"next.write<$offset, $width>(true, $index, ${u(field.value)});"
           }
         }
         case UnspecifiedInitialState => Vector.empty
-        // Historical descriptors lower here; new captures always preserve fields.
-        case ConstantInitialState(values) => values.zipWithIndex.map { case (value, index) =>
-          resetWrite(index, 0, ir.entry.totalWidth, value)
-        }
-        case MaskedInitialState(values, masks) => values.zip(masks).zipWithIndex.flatMap {
-          case ((value, mask), index) => (0 until ir.entry.totalWidth).collect {
-            case bit if mask.testBit(bit) => resetWrite(index, bit, 1, (value >> bit) & 1)
-          }
-        }
       }
       val reset = if (resetWrites.isEmpty) "(void)reset;" else
         s"if (reset != 0) {\n${resetWrites.mkString("\n")}\n}"
@@ -545,8 +534,8 @@ object StorageDPIEmitter {
       while (iterator.hasNext) {
         val file = iterator.next()
         if (!keep(file.getFileName.toString)) {
-          val old = StorageIRJson.decode(new String(Files.readAllBytes(file), UTF_8))
-          require(file.getFileName.toString == s"storage-${old.id.value}.json", "unexpected descriptor filename")
+          val id = StorageIRJson.readId(new String(Files.readAllBytes(file), UTF_8))
+          require(file.getFileName.toString == s"storage-${id.value}.json", "unexpected descriptor filename")
           Files.delete(file)
         }
       }
