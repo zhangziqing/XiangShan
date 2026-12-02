@@ -33,20 +33,28 @@ object StorageFunctionQueries {
         s"""$storage.$method($callback,
            |  [&](std::size_t, std::uint64_t value) { append(value, ${widths.head}); }$parameters);""".stripMargin
     }
+    val body = if (query.contains(HitVector)) {
+      val outputs = (0 until packing.words).map(i => s"*word_$i = mask[$i];").mkString("\n")
+      s"""const auto mask = $storage.camHitMask($callback$parameters);
+         |  $outputs
+         |  *overflow = 0;""".stripMargin
+    } else {
+      s"""$clear
+         |  *overflow = 0;
+         |  std::size_t word = 0;
+         |  unsigned shift = 0;
+         |  const auto append = [&](std::uint64_t value, unsigned width) {
+         |    if (shift + width > 64) { ++word; shift = 0; }
+         |    const auto bits = (value & intention::mask(width)) << shift;
+         |    switch (word) {
+         |      $words
+         |    }
+         |    shift += width;
+         |  };
+         |  $consume""".stripMargin
+    }
     s"""extern "C" void ${name(ir.id, op)}(svBit epoch$args, svBit *overflow) {
-       |  $clear
-       |  *overflow = 0;
-       |  std::size_t word = 0;
-       |  unsigned shift = 0;
-       |  const auto append = [&](std::uint64_t value, unsigned width) {
-       |    if (shift + width > 64) { ++word; shift = 0; }
-       |    const auto bits = (value & intention::mask(width)) << shift;
-       |    switch (word) {
-       |      $words
-       |    }
-       |    shift += width;
-       |  };
-       |  $consume
+       |  $body
        |}""".stripMargin
   }
 }

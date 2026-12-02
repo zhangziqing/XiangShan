@@ -59,6 +59,12 @@ read `current`; ordered writes merge into `next`, and reset retains its existing
 field priority. The epoch publishes the new version after old-state consumers
 sample. Replacing callback compilation does not change those cycle rules.
 
+Hit-vector queries accumulate `ceil(entries / 64)` words with `camHitMask`.
+Entry `i` maps to bit `i % 64` of word `i / 64`; unused bits in the final word
+are zero. The generator assigns every word to its corresponding DPI output
+after traversal, so the aggregate result can exceed 64 bits without per-entry
+output selection or a fixed word-count limit.
+
 `StorageDescriptorMain --emit <directory>` regenerates the executable artifacts.
 `--check` recompiles functions and checks their headers, CHIRRTL and wrapper as
 well as `storage_dpi.cpp`. Both operations need the same pinned C++ backend.
