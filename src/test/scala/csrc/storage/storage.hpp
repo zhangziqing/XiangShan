@@ -61,6 +61,65 @@ public:
   void foreachInto(Function function, Consumer consume, Parameters... parameters) const {
     for (std::size_t i = 0; i < Entries; ++i) consume(i, function(read(i), parameters...));
   }
+  template<class Consumer> bool visitCandidates(const Mask &candidates, Consumer consume) const {
+    for (std::size_t word = 0; word < MaskWords; ++word) {
+      auto remaining = candidates[word] & (word + 1 == MaskWords ? tailMask() : ~std::uint64_t{0});
+      while (remaining != 0) {
+        const auto bit = static_cast<unsigned>(__builtin_ctzll(remaining));
+        remaining &= remaining - 1;
+        if (consume(word * 64 + bit)) return true;
+      }
+    }
+    return false;
+  }
+  template<class Predicate, class... Parameters>
+  bool camAnyFiltered(const Mask &candidates, Predicate predicate, Parameters... parameters) const {
+    return visitCandidates(candidates, [&](std::size_t i) { return predicate(read(i), parameters...) != 0; });
+  }
+  template<class Predicate, class... Parameters>
+  Mask camHitMaskFiltered(const Mask &candidates, Predicate predicate, Parameters... parameters) const {
+    Mask result{};
+    visitCandidates(candidates, [&](std::size_t i) {
+      result[i / 64] |= std::uint64_t(predicate(read(i), parameters...) != 0) << (i % 64);
+      return false;
+    });
+    return result;
+  }
+  template<class Predicate, class Consumer, class... Parameters>
+  void camHitIdxIntoFiltered(const Mask &candidates, Predicate predicate,
+                            Consumer consume, Parameters... parameters) const {
+    std::size_t rank = 0;
+    visitCandidates(candidates, [&](std::size_t i) {
+      if (predicate(read(i), parameters...) != 0) consume(rank++, i);
+      return false;
+    });
+    while (rank < Entries) consume(rank++, Entries);
+  }
+  template<std::size_t MaxHits, class Predicate, class Consumer, class... Parameters>
+  bool camReadIntoFiltered(const Mask &candidates, Predicate predicate,
+                           Consumer consume, Parameters... parameters) const {
+    static_assert(MaxHits > 0 && MaxHits <= Entries, "invalid CAM hit bound");
+    std::size_t rank = 0;
+    bool overflow = false;
+    visitCandidates(candidates, [&](std::size_t i) {
+      if (predicate(read(i), parameters...) != 0) {
+        if (rank == MaxHits) overflow = true;
+        else consume(rank++, read(i), true);
+      }
+      return false;
+    });
+    while (rank < MaxHits) consume(rank++, 0, false);
+    return overflow;
+  }
+  template<unsigned Offset, unsigned FieldWidth, class Predicate, class... Parameters>
+  void camWriteFiltered(const StorageModel &current, const Mask &candidates, bool enabled,
+                        std::uint64_t value, Predicate predicate, Parameters... parameters) {
+    if (!enabled) return;
+    current.visitCandidates(candidates, [&](std::size_t i) {
+      write<Offset, FieldWidth>(predicate(current.read(i), parameters...) != 0, i, value);
+      return false;
+    });
+  }
   template<class Function>
   std::array<std::uint64_t, Entries> foreach(Function function) const {
     std::array<std::uint64_t, Entries> result{};
