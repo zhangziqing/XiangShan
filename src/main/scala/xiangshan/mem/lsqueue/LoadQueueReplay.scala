@@ -228,6 +228,8 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
   //  VAddr       : virtual address
   //  Cause       : replay cause
   //  Flags       : rar/raw queue allocate flags
+  // One entry owns all immediate slot state; nested fields follow enqueue write guards.
+  // Partial initialization leaves uop/vector payload and blockSqIdx unreset.
   private val entries: Storage[LoadQueueReplayEntry] = Storage(
     new LoadQueueReplayEntry, LoadQueueReplaySize,
     Some(Seq.fill(LoadQueueReplaySize)((new LoadQueueReplayEntry).Lit(
@@ -341,12 +343,13 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
     VecInit((0 until LoadQueueReplaySize / LoadPipelineWidth).map(i => { input(LoadPipelineWidth * i + rem) })).asUInt
   }
 
-  // stage1: select 2 entries and read their vaddr
-  val s0_oldestSel = Wire(Vec(LoadPipelineWidth, Valid(UInt(LoadQueueReplaySize.W))))
+  private val ReplayIndexWidth = log2Up(LoadQueueReplaySize + 1)
+  // S0 selects encoded physical slots; S1 reads their replay contents and vaddr.
+  val s0_oldestSel = Wire(Vec(LoadPipelineWidth, Valid(UInt(ReplayIndexWidth.W))))
   val s1_can_go = Wire(Vec(LoadPipelineWidth, Bool()))
-  val s1_oldestSel = Wire(Vec(LoadPipelineWidth, Valid(UInt(log2Up(LoadQueueReplaySize + 1).W))))
+  val s1_oldestSel = Wire(Vec(LoadPipelineWidth, Valid(UInt(ReplayIndexWidth.W))))
   val s2_can_go = Wire(Vec(LoadPipelineWidth, Bool()))
-  val s2_oldestSel = Wire(Vec(LoadPipelineWidth, Valid(UInt(log2Up(LoadQueueReplaySize + 1).W))))
+  val s2_oldestSel = Wire(Vec(LoadPipelineWidth, Valid(UInt(ReplayIndexWidth.W))))
 
   // generate mask
   val needCancel = Wire(Vec(LoadQueueReplaySize, Bool()))
@@ -389,8 +392,6 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
   val s0_remLoadHigherPriorityReplaySelMask = VecInit((0 until LoadPipelineWidth).map(rem => getRemBits(s0_loadHigherPriorityReplaySelMask)(rem)))
   val s0_loadLowerPriorityReplaySelMask = VecInit(selection.map(_.lowPriority)).asUInt
   val s0_remLoadLowerPriorityReplaySelMask = VecInit((0 until LoadPipelineWidth).map(rem => getRemBits(s0_loadLowerPriorityReplaySelMask)(rem)))
-  val s0_loadNormalReplaySelMask = s0_loadLowerPriorityReplaySelMask | s0_loadHigherPriorityReplaySelMask | s0_loadHintSelMask
-  val s0_remNormalReplaySelVec = VecInit((0 until LoadPipelineWidth).map(rem => s0_remLoadLowerPriorityReplaySelMask(rem) | s0_remLoadHigherPriorityReplaySelMask(rem) | s0_remLoadHintSelMask(rem)))
   val s0_remPriorityReplaySelVec = VecInit((0 until LoadPipelineWidth).map(rem => {
         Mux(s0_remHintSelValidVec(rem), s0_remLoadHintSelMask(rem),
           Mux(ParallelORR(s0_remLoadHigherPriorityReplaySelMask(rem)), s0_remLoadHigherPriorityReplaySelMask(rem), s0_remLoadLowerPriorityReplaySelMask(rem)))
@@ -411,26 +412,18 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
     // select enqueue earlest inst
     val ageOldest = AgeDetector(LoadQueueReplaySize / LoadPipelineWidth, s0_remEnqSelVec(rport), s0_remFreeSelVec(rport), s0_remPriorityReplaySelVec(rport))
     assert(!(ageOldest.valid && PopCount(ageOldest.bits) > 1.U), "oldest index must be one-hot!")
-    val ageOldestValid = ageOldest.valid
-    val ageOldestIndexOH = ageOldest.bits
+    val ageOldestIndex = OHToUInt(ageOldest.bits)
 
     // select program order oldest
     val l2HintFirst = io.l2_hint.valid && ParallelORR(s0_remOldestHintSelVec(rport))
     val issOldestValid = l2HintFirst || ParallelORR(s0_remOldestSelVec(rport))
-    val issOldestIndexOH = Mux(l2HintFirst, PriorityEncoderOH(s0_remOldestHintSelVec(rport)), PriorityEncoderOH(s0_remOldestSelVec(rport)))
-
-    val oldest = Wire(Valid(UInt()))
-    val oldestSel = Mux(issOldestValid, issOldestIndexOH, ageOldestIndexOH)
-    val oldestBitsVec = Wire(Vec(LoadQueueReplaySize, Bool()))
-
-    require((LoadQueueReplaySize % LoadPipelineWidth) == 0)
-    oldestBitsVec.foreach(e => e := false.B)
-    for (i <- 0 until LoadQueueReplaySize / LoadPipelineWidth) {
-      oldestBitsVec(i * LoadPipelineWidth + rport) := oldestSel(i)
-    }
-
+    val issOldestIndex = Mux(l2HintFirst,
+      PriorityEncoder(s0_remOldestHintSelVec(rport)), PriorityEncoder(s0_remOldestSelVec(rport)))
+    val localIndex = Mux(issOldestValid, issOldestIndex, ageOldestIndex)
+    val oldest = Wire(Valid(UInt(ReplayIndexWidth.W)))
     oldest.valid := ageOldest.valid || issOldestValid
-    oldest.bits := oldestBitsVec.asUInt
+    // A valid lane-local index maps to exactly one physical slot; invalid selections retain zero.
+    oldest.bits := Mux(oldest.valid, localIndex * LoadPipelineWidth.U + rport.U, 0.U)
     oldest
   }))
 
@@ -452,14 +445,11 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
     val s0_can_go = s1_can_go(i) ||
                     s1_entry(i).info.uop.robIdx.needFlush(io.redirect) ||
                     s1_entry(i).info.uop.robIdx.needFlush(RegNext(io.redirect))
-    val s0_oldestSelIndexOH = s0_oldestSel(i).bits // one-hot
     s1_oldestSel(i).valid := RegEnable(s0_oldestSel(i).valid, false.B, s0_can_go)
-    s1_oldestSel(i).bits := RegEnable(OHToUInt(s0_oldestSel(i).bits), s0_can_go)
+    s1_oldestSel(i).bits := RegEnable(s0_oldestSel(i).bits, s0_can_go)
 
-    for (j <- 0 until LoadQueueReplaySize) {
-      when (s0_can_go && s0_oldestSel(i).valid && s0_oldestSelIndexOH(j)) {
-        entries.writeField(j.U, scheduledField, true.B)
-      }
+    when (s0_can_go && s0_oldestSel(i).valid) {
+      entries.writeField(s0_oldestSel(i).bits, scheduledField, true.B)
     }
   }
   val s2_cancelReplay = Wire(Vec(LoadPipelineWidth, Bool()))
@@ -565,8 +555,9 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
 
     //  Allocated ready
     val offset = PopCount(newEnqueue.take(w))
-    val enqIndex = Mux(enq.bits.isLoadReplay, enq.bits.schedIndex, freeList.io.allocateSlot(offset))
-    enqIndexOH(w) := UIntToOH(enqIndex)
+    val enqIndex = Wire(UInt(ReplayIndexWidth.W))
+    enqIndex := Mux(enq.bits.isLoadReplay, enq.bits.schedIndex, freeList.io.allocateSlot(offset))
+    enqIndexOH(w) := UIntToOH(enqIndex, LoadQueueReplaySize)
     enq.ready := true.B
 
     val debug_robIdx = enq.bits.uop.robIdx.asUInt
@@ -583,7 +574,7 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
       //  Allocate new entry
       status.allocated := true.B
       status.scheduled := false.B
-      info.uop       := enq.bits.uop
+      info.uop := enq.bits.uop
       info.uop.exceptionVec := 0.U.asTypeOf(enq.bits.uop.exceptionVec)
       info.vecReplay.isvec := enq.bits.isvec
       info.vecReplay.isLastElem := enq.bits.isLastElem
@@ -591,18 +582,18 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
       info.vecReplay.uop_unit_stride_fof := enq.bits.uop_unit_stride_fof
       info.vecReplay.usSecondInv := enq.bits.usSecondInv
       info.vecReplay.elemIdx := enq.bits.elemIdx
-      info.vecReplay.alignedType:= enq.bits.alignedType
+      info.vecReplay.alignedType := enq.bits.alignedType
       info.vecReplay.mbIndex := enq.bits.mbIndex
       info.vecReplay.elemIdxInsideVd := enq.bits.elemIdxInsideVd
       info.vecReplay.reg_offset := enq.bits.reg_offset
       info.vecReplay.vecActive := enq.bits.vecActive
       info.vecReplay.is_first_ele := enq.bits.is_first_ele
-      info.vecReplay.mask         := enq.bits.mask
+      info.vecReplay.mask := enq.bits.mask
 
       vaddrModule.io.wen(w)   := true.B
       vaddrModule.io.waddr(w) := enqIndex
       vaddrModule.io.wdata(w) := enq.bits.vaddr
-      info.debugVaddr   := enq.bits.vaddr
+      info.debugVaddr := enq.bits.vaddr
 
       /**
        * used for feedback and replay
@@ -614,8 +605,8 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
 
 
       // init
-      status.blocking     := true.B
-      status.strict       := false.B
+      status.blocking := true.B
+      status.strict := false.B
 
       // update blocking pointer
       when (replayInfo.cause(LoadReplayCauses.C_BC) ||
@@ -643,13 +634,14 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
 
       // special case: st-ld violation
       when (replayInfo.cause(LoadReplayCauses.C_MA)) {
-        entries.writeField(enqIndex, blockSqIdxField, replayInfo.addr_inv_sq_idx)
         status.strict := enq.bits.uop.loadWaitStrict
       }
 
       // special case: data forward fail
-      when (replayInfo.cause(LoadReplayCauses.C_FF)) {
-        entries.writeField(enqIndex, blockSqIdxField, replayInfo.data_inv_sq_idx)
+      when (replayInfo.cause(LoadReplayCauses.C_MA) || replayInfo.cause(LoadReplayCauses.C_FF)) {
+        // Forward failure is the later assignment when both dependency causes are set.
+        entries.writeField(enqIndex, blockSqIdxField,
+          Mux(replayInfo.cause(LoadReplayCauses.C_FF), replayInfo.data_inv_sq_idx, replayInfo.addr_inv_sq_idx))
       }
       // extra info
       info.replayCarry := replayInfo.rep_carry
@@ -660,7 +652,7 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
         entries.writeField(enqIndex, missMSHRIdField, replayInfo.mshr_id)
       }
       info.dataInLastBeat := dataInLastBeat
-      //info.dataInLastBeat := Mux(io.l2_hint.bits.isKeyword, !dataInLastBeat, dataInLastBeat)
+      // info.dataInLastBeat := Mux(io.l2_hint.bits.isKeyword, !dataInLastBeat, dataInLastBeat)
       entries.writeField(enqIndex, infoField, info)
       entries.writeField(enqIndex, statusField, status)
     }
