@@ -17,8 +17,10 @@ package xiangshan.mem
 
 import org.chipsalliance.cde.config._
 import chisel3._
+import chisel3.experimental.BundleLiterals._
 import chisel3.util._
 import utils._
+import utils.QueueModel.{FieldOf, IntentionCallback, Storage}
 import utility._
 import xiangshan._
 import xiangshan.ExceptionNO._
@@ -168,6 +170,7 @@ object AgeDetector {
 
 
 class LoadQueueReplay(implicit p: Parameters) extends XSModule
+  with IntentionCallback
   with HasDCacheParameters
   with HasCircularQueuePtrHelper
   with HasLoadHelper
@@ -227,8 +230,18 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
   //  Flags       : rar/raw queue allocate flags
   val allocated = RegInit(VecInit(List.fill(LoadQueueReplaySize)(false.B))) // The control signals need to explicitly indicate the initial value
   val scheduled = RegInit(VecInit(List.fill(LoadQueueReplaySize)(false.B)))
-  val uop = Reg(Vec(LoadQueueReplaySize, new DynInst))
-  val vecReplay = Reg(Vec(LoadQueueReplaySize, new VecReplayInfo))
+  private val entries: Storage[LoadQueueReplayEntry] = Storage(
+    new LoadQueueReplayEntry, LoadQueueReplaySize,
+    Some(Seq.fill(LoadQueueReplaySize)((new LoadQueueReplayEntry).Lit(
+      _.info -> (new LoadQueueReplayInfo).Lit(
+        _.debugVaddr -> 0.U(VAddrBits.W), _.cause -> 0.U(LoadReplayCauses.allCauses.W),
+        _.replacementUpdated -> false.B, _.missDbUpdated -> false.B,
+        _.replayCarry -> (new ReplayCarry(nWays)).Lit(_.real_way_en -> 0.U(nWays.W), _.valid -> false.B),
+        _.dataInLastBeat -> false.B)))))
+  private val infoField = FieldOf(new LoadQueueReplayEntry)(_.info)
+  val entryInfo = VecInit(entries.foreach(_.info))
+  val uop = VecInit(entryInfo.map(_.uop))
+  val vecReplay = VecInit(entryInfo.map(_.vecReplay))
   val vaddrModule = Module(new LqVAddrModule(
     gen = UInt(VAddrBits.W),
     numEntries = LoadQueueReplaySize,
@@ -238,8 +251,8 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
     numWDelay = 2,
     numCamPort = 0))
   vaddrModule.io := DontCare
-  val debug_vaddr = RegInit(VecInit(List.fill(LoadQueueReplaySize)(0.U(VAddrBits.W))))
-  val cause = RegInit(VecInit(List.fill(LoadQueueReplaySize)(0.U(LoadReplayCauses.allCauses.W))))
+  val debug_vaddr = VecInit(entryInfo.map(_.debugVaddr))
+  val cause = VecInit(entryInfo.map(_.cause))
   val blocking = RegInit(VecInit(List.fill(LoadQueueReplaySize)(false.B)))
   val strict = RegInit(VecInit(List.fill(LoadQueueReplaySize)(false.B)))
 
@@ -263,11 +276,11 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
   val missMSHRId = RegInit(VecInit(List.fill(LoadQueueReplaySize)(0.U((log2Up(cfg.nMissEntries+1).W)))))
   val tlbHintId = RegInit(VecInit(List.fill(LoadQueueReplaySize)(0.U((log2Up(loadfiltersize+1).W)))))
   // Has this load already updated dcache replacement?
-  val replacementUpdated = RegInit(VecInit(List.fill(LoadQueueReplaySize)(false.B)))
-  val missDbUpdated = RegInit(VecInit(List.fill(LoadQueueReplaySize)(false.B)))
+  val replacementUpdated = VecInit(entryInfo.map(_.replacementUpdated))
+  val missDbUpdated = VecInit(entryInfo.map(_.missDbUpdated))
   val trueCacheMissReplay = WireInit(VecInit(cause.map(_(LoadReplayCauses.C_DM))))
-  val replayCarryReg = RegInit(VecInit(List.fill(LoadQueueReplaySize)(ReplayCarry(nWays, 0.U, false.B))))
-  val dataInLastBeatReg = RegInit(VecInit(List.fill(LoadQueueReplaySize)(false.B)))
+  val replayCarryReg = VecInit(entryInfo.map(_.replayCarry))
+  val dataInLastBeatReg = VecInit(entryInfo.map(_.dataInLastBeat))
   //  LoadQueueReplay deallocate
   val freeMaskVec = Wire(Vec(LoadQueueReplaySize, Bool()))
 
@@ -501,10 +514,11 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
 
   val replay_req = Wire(Vec(LoadPipelineWidth, DecoupledIO(new LsPipelineBundle)))
 
+  val s1_info = s1_oldestSel.map(sel => entries.read(sel.bits).info)
   for (i <- 0 until LoadPipelineWidth) {
     val s0_can_go = s1_can_go(i) ||
-                    uop(s1_oldestSel(i).bits).robIdx.needFlush(io.redirect) ||
-                    uop(s1_oldestSel(i).bits).robIdx.needFlush(RegNext(io.redirect))
+                    s1_info(i).uop.robIdx.needFlush(io.redirect) ||
+                    s1_info(i).uop.robIdx.needFlush(RegNext(io.redirect))
     val s0_oldestSelIndexOH = s0_oldestSel(i).bits // one-hot
     s1_oldestSel(i).valid := RegEnable(s0_oldestSel(i).valid, false.B, s0_can_go)
     s1_oldestSel(i).bits := RegEnable(OHToUInt(s0_oldestSel(i).bits), s0_can_go)
@@ -517,8 +531,8 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
   }
   val s2_cancelReplay = Wire(Vec(LoadPipelineWidth, Bool()))
   for (i <- 0 until LoadPipelineWidth) {
-    val s1_cancel = uop(s1_oldestSel(i).bits).robIdx.needFlush(io.redirect) ||
-                    uop(s1_oldestSel(i).bits).robIdx.needFlush(RegNext(io.redirect))
+    val s1_cancel = s1_info(i).uop.robIdx.needFlush(io.redirect) ||
+                    s1_info(i).uop.robIdx.needFlush(RegNext(io.redirect))
     val s1_oldestSelV = s1_oldestSel(i).valid && !s1_cancel
     s1_can_go(i)          := replayCanFire(i) && (!s2_oldestSel(i).valid || replay_req(i).fire) || s2_cancelReplay(i)
     s2_oldestSel(i).valid := RegEnable(Mux(s1_can_go(i), s1_oldestSelV, false.B), false.B, (s1_can_go(i) || replay_req(i).fire))
@@ -530,14 +544,14 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
 
   for (i <- 0 until LoadPipelineWidth) {
     val s1_replayIdx = s1_oldestSel(i).bits
-    val s2_replayUop = RegEnable(uop(s1_replayIdx), s1_can_go(i))
-    val s2_vecReplay = RegEnable(vecReplay(s1_replayIdx), s1_can_go(i))
+    val s2_replayUop = RegEnable(s1_info(i).uop, s1_can_go(i))
+    val s2_vecReplay = RegEnable(s1_info(i).vecReplay, s1_can_go(i))
     val s2_replayMSHRId = RegEnable(missMSHRId(s1_replayIdx), s1_can_go(i))
-    val s2_replacementUpdated = RegEnable(replacementUpdated(s1_replayIdx), s1_can_go(i))
-    val s2_missDbUpdated = RegEnable(missDbUpdated(s1_replayIdx), s1_can_go(i))
-    val s2_replayCauses = RegEnable(cause(s1_replayIdx), s1_can_go(i))
-    val s2_replayCarry = RegEnable(replayCarryReg(s1_replayIdx), s1_can_go(i))
-    val s2_replayCacheMissReplay = RegEnable(trueCacheMissReplay(s1_replayIdx), s1_can_go(i))
+    val s2_replacementUpdated = RegEnable(s1_info(i).replacementUpdated, s1_can_go(i))
+    val s2_missDbUpdated = RegEnable(s1_info(i).missDbUpdated, s1_can_go(i))
+    val s2_replayCauses = RegEnable(s1_info(i).cause, s1_can_go(i))
+    val s2_replayCarry = RegEnable(s1_info(i).replayCarry, s1_can_go(i))
+    val s2_replayCacheMissReplay = RegEnable(s1_info(i).cause(LoadReplayCauses.C_DM), s1_can_go(i))
     s2_cancelReplay(i) := s2_replayUop.robIdx.needFlush(io.redirect)
 
     s2_can_go(i) := DontCare
@@ -635,29 +649,30 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
     when (needEnqueue(w) && enq.ready) {
       freeList.io.doAllocate(w) := !enq.bits.isLoadReplay
 
+      val info = Wire(new LoadQueueReplayInfo)
       //  Allocate new entry
       allocated(enqIndex) := true.B
       scheduled(enqIndex) := false.B
-      uop(enqIndex)       := enq.bits.uop
-      uop(enqIndex).exceptionVec := 0.U.asTypeOf(enq.bits.uop.exceptionVec)
-      vecReplay(enqIndex).isvec := enq.bits.isvec
-      vecReplay(enqIndex).isLastElem := enq.bits.isLastElem
-      vecReplay(enqIndex).is128bit := enq.bits.is128bit
-      vecReplay(enqIndex).uop_unit_stride_fof := enq.bits.uop_unit_stride_fof
-      vecReplay(enqIndex).usSecondInv := enq.bits.usSecondInv
-      vecReplay(enqIndex).elemIdx := enq.bits.elemIdx
-      vecReplay(enqIndex).alignedType:= enq.bits.alignedType
-      vecReplay(enqIndex).mbIndex := enq.bits.mbIndex
-      vecReplay(enqIndex).elemIdxInsideVd := enq.bits.elemIdxInsideVd
-      vecReplay(enqIndex).reg_offset := enq.bits.reg_offset
-      vecReplay(enqIndex).vecActive := enq.bits.vecActive
-      vecReplay(enqIndex).is_first_ele := enq.bits.is_first_ele
-      vecReplay(enqIndex).mask         := enq.bits.mask
+      info.uop       := enq.bits.uop
+      info.uop.exceptionVec := 0.U.asTypeOf(enq.bits.uop.exceptionVec)
+      info.vecReplay.isvec := enq.bits.isvec
+      info.vecReplay.isLastElem := enq.bits.isLastElem
+      info.vecReplay.is128bit := enq.bits.is128bit
+      info.vecReplay.uop_unit_stride_fof := enq.bits.uop_unit_stride_fof
+      info.vecReplay.usSecondInv := enq.bits.usSecondInv
+      info.vecReplay.elemIdx := enq.bits.elemIdx
+      info.vecReplay.alignedType:= enq.bits.alignedType
+      info.vecReplay.mbIndex := enq.bits.mbIndex
+      info.vecReplay.elemIdxInsideVd := enq.bits.elemIdxInsideVd
+      info.vecReplay.reg_offset := enq.bits.reg_offset
+      info.vecReplay.vecActive := enq.bits.vecActive
+      info.vecReplay.is_first_ele := enq.bits.is_first_ele
+      info.vecReplay.mask         := enq.bits.mask
 
       vaddrModule.io.wen(w)   := true.B
       vaddrModule.io.waddr(w) := enqIndex
       vaddrModule.io.wdata(w) := enq.bits.vaddr
-      debug_vaddr(enqIndex)   := enq.bits.vaddr
+      info.debugVaddr   := enq.bits.vaddr
 
       /**
        * used for feedback and replay
@@ -665,7 +680,7 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
       // set flags
       val replayInfo = enq.bits.rep_info
       val dataInLastBeat = replayInfo.last_beat
-      cause(enqIndex) := replayInfo.cause.asUInt
+      info.cause := replayInfo.cause.asUInt
 
 
       // init
@@ -707,15 +722,16 @@ class LoadQueueReplay(implicit p: Parameters) extends XSModule
         blockSqIdx(enqIndex) := replayInfo.data_inv_sq_idx
       }
       // extra info
-      replayCarryReg(enqIndex) := replayInfo.rep_carry
-      replacementUpdated(enqIndex) := enq.bits.replacementUpdated
-      missDbUpdated(enqIndex) := enq.bits.missDbUpdated
+      info.replayCarry := replayInfo.rep_carry
+      info.replacementUpdated := enq.bits.replacementUpdated
+      info.missDbUpdated := enq.bits.missDbUpdated
       // update mshr_id only when the load has already been handled by mshr
       when(enq.bits.handledByMSHR) {
         missMSHRId(enqIndex) := replayInfo.mshr_id
       }
-      dataInLastBeatReg(enqIndex) := dataInLastBeat
-      //dataInLastBeatReg(enqIndex) := Mux(io.l2_hint.bits.isKeyword, !dataInLastBeat, dataInLastBeat)
+      info.dataInLastBeat := dataInLastBeat
+      //info.dataInLastBeat := Mux(io.l2_hint.bits.isKeyword, !dataInLastBeat, dataInLastBeat)
+      entries.writeField(enqIndex, infoField, info)
     }
 
     //
