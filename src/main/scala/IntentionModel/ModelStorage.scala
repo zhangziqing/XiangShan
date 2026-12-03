@@ -443,7 +443,7 @@ object StorageDPIEmitter {
   private def cpp(models: Vector[StorageIR], hasFunctions: Boolean): String = {
     require(models.map(_.id).distinct.size == models.size, "duplicate storage ID in executable")
     val ordered = models.sortBy(_.id.value)
-    val functionInclude = if (hasFunctions) "#include \"storage_functions.hpp\"\n#include \"storage_functions.inc\"" else ""
+    val functionInclude = if (hasFunctions) "#include \"storage_functions.hpp\"" else ""
     def u(bits: BigInt): String = s"UINT64_C(0x${bits.toString(16)})"
     val storageModels = ordered.map { ir =>
       require(ir.entry.totalWidth <= 64, "DPI entry width must be at most 64 bits")
@@ -575,7 +575,8 @@ object StorageDescriptorMain {
     if (args(0) == "--check") {
       require(new String(Files.readAllBytes(source), UTF_8) == StorageDPIEmitter.cpp(models),
         "generated Storage DPI C++ is stale")
-      println(s"Validated ${models.size} storage descriptors and generated DPI C++")
+      StorageFunctionArtifacts.check(StorageDPIEmitter.functionDefinitions(models), directory)
+      println(s"Validated ${models.size} storage descriptors, generated DPI C++ and function artifacts")
     } else {
       StorageDPIEmitter.emit(models, directory)
       println(s"Generated DPI C++ from ${models.size} storage descriptors")

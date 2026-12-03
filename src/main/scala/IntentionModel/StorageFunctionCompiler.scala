@@ -1,17 +1,28 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 package IntentionModel
 
-import circt.stage.{CIRCTTarget, CIRCTTargetAnnotation, FirtoolBinaryPath, FirtoolOption}
-import firrtl.{AnnotationSeq, EmittedVerilogCircuitAnnotation, ir => F}
-import firrtl.stage.{FirrtlCircuitAnnotation, OutputFileAnnotation}
+import firrtl.{ir => F}
 
-/** Check the callback contract before optimization, then use Chisel's CIRCT phase. */
+/** Validate captured functions, then compile them with the pinned CIRCT C++ backend. */
 private[IntentionModel] object StorageFunctionCompiler {
-  /** Replay descriptors captured before SystemVerilog was saved in the function. */
-  def fromChirrtl(source: String): String = {
-    val binary = firtoolresolver.Resolve(chisel3.BuildInfo.firtoolVersion.get, true)
+  private lazy val binary: String = {
+    val path = sys.env.getOrElse("INTENTION_FUNCTION_FIRTOOL", firtoolresolver.Resolve(
+      chisel3.BuildInfo.firtoolVersion.get, true)
       .fold(message => throw new IllegalStateException(message), _.path.toString)
-    os.proc(binary, "-format=fir", "--disable-all-randomization").call(stdin = source).out.text()
+    )
+    val version = os.proc(path, "--version").call().out.text()
+    require(version.linesIterator.exists(_.matches("CIRCT firtool-1\\.62\\.1(?:[-+ ].*)?")),
+      s"Storage functions require the CIRCT firtool-1.62.1 C++ backend: $path\n$version")
+    path
+  }
+
+  def fromChirrtl(source: String): String = {
+    val result = os.proc(binary, "-format=fir", "--emit-cpp", "--disable-all-randomization")
+      .call(stdin = source, check = false)
+    require(result.exitCode == 0,
+      s"Storage C++ compilation failed. Set INTENTION_FUNCTION_FIRTOOL to the patched " +
+        s"firtool-1.62.1 binary with --emit-cpp support.\n${result.err.text()}")
+    result.out.text()
   }
 
   private def unsupported(value: Any): Nothing =
@@ -45,15 +56,8 @@ private[IntentionModel] object StorageFunctionCompiler {
     case other => unsupported(other.serialize)
   }
 
-  def apply(module: F.Module, annotations: AnnotationSeq): String = {
+  def validate(module: F.Module): Unit = {
     module.ports.foreach(p => dataType(p.tpe))
     statement(module.body)
-    val circuit = F.Circuit(F.NoInfo, Seq(module), module.name)
-    val options = Seq(FirrtlCircuitAnnotation(circuit), OutputFileAnnotation(module.name),
-      CIRCTTargetAnnotation(CIRCTTarget.SystemVerilog), FirtoolOption("--disable-all-randomization")) ++
-      annotations.collect { case path: FirtoolBinaryPath => path }
-    new circt.stage.phases.CIRCT().transform(options).collectFirst {
-      case EmittedVerilogCircuitAnnotation(result) => result.value
-    }.getOrElse(throw new IllegalStateException("CIRCT did not emit the callback module"))
   }
 }

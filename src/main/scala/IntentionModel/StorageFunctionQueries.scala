@@ -14,39 +14,67 @@ object StorageFunctionQueries {
     val types = ir.values.map(v => v.id -> v.tpe).toMap
     val widths = results.map(r => StorageLayout.width(types(r)))
     val packing = StorageQueryPacking(widths)
-    val args = params.indices.map(i => s", unsigned long long parameter_$i").mkString +
+    val arguments = params.indices.map(i => s", unsigned long long parameter_$i").mkString +
       (0 until packing.words).map(i => s", unsigned long long *word_$i").mkString
-    val parameters = params.indices.map(i => s", parameter_$i").mkString
-    val clear = (0 until packing.words).map(i => s"*word_$i = 0;").mkString("\n")
-    val words = (0 until packing.words).map(i => s"case $i: *word_$i |= bits; break;").mkString("\n")
-    val storage = s"storage_${ir.id.value}[epoch != 0]"
-    val callback = StorageFunctionCpp.name(function)
-    val consume = query match {
-      case Some(AnyMatch) => s"append($storage.camAny($callback$parameters), 1);"
-      case Some(ReadMatches(n)) =>
-        s"""*overflow = $storage.camReadInto<$n>($callback,
-           |  [&](std::size_t, std::uint64_t value, bool hit) {
-           |    append(value, ${widths.head}); append(hit, 1);
-           |  }$parameters);""".stripMargin
-      case _ =>
-        val method = if (query.contains(HitIndices)) "camHitIdxInto" else "foreachInto"
-        s"""$storage.$method($callback,
-           |  [&](std::size_t, std::uint64_t value) { append(value, ${widths.head}); }$parameters);""".stripMargin
+    val values = Map(
+      "storage" -> s"storage_${ir.id.value}[epoch != 0]",
+      "callback" -> StorageFunctionCpp.name(function),
+      "parameters" -> params.indices.map(i => s", parameter_$i").mkString,
+      "width" -> widths.head.toString,
+      "clear" -> (0 until packing.words).map(i => s"*word_$i = 0;").mkString("\n"),
+      "cases" -> (0 until packing.words).map(i => s"case $i: *word_$i |= bits; break;").mkString("\n"),
+      "outputs" -> (0 until packing.words).map(i => s"*word_$i = mask[$i];").mkString("\n")
+    )
+    val (template, bindings) = query match {
+      case None => "foreach" -> values
+      case Some(AnyMatch) => "camAny" -> values
+      case Some(HitVector) => "camHitVector" -> values
+      case Some(HitIndices) => "camHitIndices" -> values
+      case Some(ReadMatches(n)) => "camRead" -> (values + ("maxHits" -> n.toString))
     }
-    s"""extern "C" void ${name(ir.id, op)}(svBit epoch$args, svBit *overflow) {
-       |  $clear
-       |  *overflow = 0;
-       |  std::size_t word = 0;
-       |  unsigned shift = 0;
-       |  const auto append = [&](std::uint64_t value, unsigned width) {
-       |    if (shift + width > 64) { ++word; shift = 0; }
-       |    const auto bits = (value & intention::mask(width)) << shift;
-       |    switch (word) {
-       |      $words
-       |    }
-       |    shift += width;
-       |  };
-       |  $consume
-       |}""".stripMargin
+    StorageFunctionQueryTemplates.render("function", Map(
+      "name" -> name(ir.id, op), "arguments" -> arguments,
+      "body" -> StorageFunctionQueryTemplates.render(template, bindings)
+    ))
   }
+}
+
+private object StorageFunctionQueryTemplates {
+  private val packing = """${clear}
+    |  *overflow = 0;
+    |  std::size_t word = 0;
+    |  unsigned shift = 0;
+    |  const auto append = [&](std::uint64_t value, unsigned width) {
+    |    if (shift + width > 64) { ++word; shift = 0; }
+    |    const auto bits = (value & intention::mask(width)) << shift;
+    |    switch (word) {
+    |      ${cases}
+    |    }
+    |    shift += width;
+    |  };
+    |  ${consume}""".stripMargin
+
+  private def packed(consume: String): String = packing.replace("${consume}", consume)
+
+  private val templates = Map(
+    "function" -> """extern "C" void ${name}(svBit epoch${arguments}, svBit *overflow) {
+      |  ${body}
+      |}""".stripMargin,
+    "foreach" -> packed("""${storage}.foreachInto(${callback},
+      |  [&](std::size_t, std::uint64_t value) { append(value, ${width}); }${parameters});""".stripMargin),
+    "camAny" -> packed("append(${storage}.camAny(${callback}${parameters}), 1);"),
+    "camHitVector" -> """const auto mask = ${storage}.camHitMask(${callback}${parameters});
+      |  ${outputs}
+      |  *overflow = 0;""".stripMargin,
+    "camHitIndices" -> packed("""${storage}.camHitIdxInto(${callback},
+      |  [&](std::size_t, std::uint64_t value) { append(value, ${width}); }${parameters});""".stripMargin),
+    "camRead" -> packed("""*overflow = ${storage}.camReadInto<${maxHits}>(${callback},
+      |  [&](std::size_t, std::uint64_t value, bool hit) {
+      |    append(value, ${width}); append(hit, 1);
+      |  }${parameters});""".stripMargin)
+  )
+
+  private val placeholder = """\$\{(\w+)\}""".r
+  def render(name: String, values: Map[String, String]): String =
+    placeholder.replaceAllIn(templates(name), m => java.util.regex.Matcher.quoteReplacement(values(m.group(1))))
 }
