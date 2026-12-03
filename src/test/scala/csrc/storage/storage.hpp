@@ -14,15 +14,45 @@ constexpr std::uint64_t mask(unsigned width) {
 /** Layout and call order are fixed by the validated IR at code generation.
   * Reads observe committed state; the generated cycle function orders updates.
   */
-template<std::size_t Entries, unsigned Width> class StorageModel {
+template<std::size_t Words, unsigned... Bits> struct StorageBitmaps {
+  std::array<std::array<std::uint64_t, Words>, sizeof...(Bits)> planes{};
+};
+template<std::size_t Words> struct StorageBitmaps<Words> {};
+
+template<std::size_t Entries, unsigned Width, unsigned... BitmapBits>
+class StorageModel : private StorageBitmaps<(Entries + 63) / 64, BitmapBits...> {
   static_assert(Entries > 0 && Width > 0 && Width <= 64, "invalid storage shape");
+  static_assert(((BitmapBits < Width) && ...), "bitmap bit outside Entry");
 public:
   using Entry = std::conditional_t<(Width <= 8), std::uint8_t,
     std::conditional_t<(Width <= 16), std::uint16_t,
     std::conditional_t<(Width <= 32), std::uint32_t, std::uint64_t>>>;
   using State = std::array<Entry, Entries>;
+  using Mask = std::array<std::uint64_t, (Entries + 63) / 64>;
+  static constexpr std::size_t MaskWords = (Entries + 63) / 64;
+  static constexpr std::uint64_t tailMask() {
+    return mask(Entries % 64 == 0 ? 64 : Entries % 64);
+  }
+  template<unsigned Bit> static constexpr std::size_t bitmapPosition() {
+    static_assert(((Bit == BitmapBits) || ...), "bitmap was not materialized");
+    constexpr std::array<unsigned, sizeof...(BitmapBits)> offsets{BitmapBits...};
+    for (std::size_t i = 0; i < offsets.size(); ++i)
+      if (offsets[i] == Bit) return i;
+    return offsets.size();
+  }
+  template<unsigned Bit> const Mask &bitmap() const {
+    return this->planes[bitmapPosition<Bit>()];
+  }
 private:
   State state_{};
+  template<unsigned Offset, unsigned FieldWidth, unsigned Bit>
+  void updateBitmap(std::size_t index, std::uint64_t value) {
+    if constexpr (Bit >= Offset && Bit < Offset + FieldWidth) {
+      auto &word = this->planes[bitmapPosition<Bit>()][index / 64];
+      const auto selected = std::uint64_t{1} << (index % 64);
+      word = (word & ~selected) | (((value >> Bit) & 1) << (index % 64));
+    }
+  }
 public:
   std::uint64_t read(std::uint64_t index) const {
     return index < Entries ? state_[static_cast<std::size_t>(index)] : 0;
@@ -120,6 +150,7 @@ public:
       constexpr auto shifted = field << Offset;
       word = static_cast<Entry>((std::uint64_t{word} & ~shifted) | ((value & field) << Offset));
     }
+    (updateBitmap<Offset, FieldWidth, BitmapBits>(static_cast<std::size_t>(index), word), ...);
   }
 };
 
