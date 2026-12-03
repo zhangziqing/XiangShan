@@ -25,6 +25,25 @@ private[IntentionModel] object StorageFunctionCompiler {
     result.out.text()
   }
 
+  def compile(f: StorageFunctionDef, predicate: Boolean): StorageCompiledFunction = {
+    if (!predicate || sys.env.get("INTENTION_STORAGE_BITMAPS").contains("0"))
+      return StorageCompiledFunction(f, fromChirrtl(f.chirrtl))
+    require(f.output.shape == UIntType(1), "CAM predicate must return one bit")
+    val temporary = os.temp.dir(prefix = "intention-predicate-")
+    try {
+      val plan = temporary / "predicate.json"
+      val fields = f.inputs.head.leaves.filter(_.width == 1).map(_.offset).distinct.sorted
+      val bitOption = if (fields.isEmpty) Vector.empty else
+        Vector(s"--cpp-predicate-bits=${fields.mkString(",")}")
+      val command = Vector(binary, "-format=fir", "--emit-cpp", "--disable-all-randomization",
+        "--cpp-predicate-entry=0", s"--cpp-predicate-plan=$plan") ++ bitOption
+      val result = os.proc(command).call(stdin = f.chirrtl, check = false)
+      require(result.exitCode == 0, s"Storage predicate compilation failed:\n${result.err.text()}")
+      val metadata = os.read(plan)
+      StorageCompiledFunction(f, result.out.text(), StoragePredicatePlan.decode(f, metadata), Some(metadata))
+    } finally os.remove.all(temporary)
+  }
+
   private def unsupported(value: Any): Nothing =
     throw new IllegalArgumentException(s"unsupported pure function hardware: $value")
 
