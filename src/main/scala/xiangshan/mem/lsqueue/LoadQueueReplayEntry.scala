@@ -6,6 +6,7 @@ import chisel3.util.log2Up
 import org.chipsalliance.cde.config.Parameters
 import xiangshan.XSBundle
 import xiangshan.backend.Bundles.DynInst
+import xiangshan.backend.rob.RobPtr
 import xiangshan.cache.HasDCacheParameters
 import xiangshan.cache.mmu.HasTlbConst
 import xiangshan.cache.wpu.ReplayCarry
@@ -40,4 +41,21 @@ class LoadQueueReplayEntry(implicit p: Parameters) extends XSBundle
   val blockSqIdx = new SqPtr
   val missMSHRId = UInt(log2Up(cfg.nMissEntries + 1).W)
   val tlbHintId = UInt(log2Up(loadfiltersize + 1).W)
+}
+
+/** Read-only scheduling results; no replay payload leaves the bulk query. */
+class LoadQueueReplaySelection extends Bundle {
+  val allocated = Bool()
+  val highPriority = Bool()
+  val lowPriority = Bool()
+  val hintSelected = Bool()
+  val oldestMatch = Bool()
+  val olderMatch = Bool()
+}
+
+/** The existing topdown reduction consumes only these ordering keys. */
+class LoadQueueReplayDebugMatch(implicit p: Parameters) extends XSBundle {
+  val matched = Bool()
+  val robIdx = new RobPtr
+  val lqIdx = new LqPtr
 }
