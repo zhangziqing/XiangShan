@@ -17,22 +17,37 @@ object StorageFunctionArtifacts {
     finally files.close()
   }
 
-  private def artifacts(functions: Vector[StorageFunctionDef]): Vector[(String, String)] = {
-    val header = StorageFunctionCpp.header(functions)
-    val bodies = functions.sortBy(_.id.value).flatMap { f =>
-      val source = try StorageFunctionCompiler.fromChirrtl(f.chirrtl) catch {
+  private[IntentionModel] def compile(models: Vector[StorageIR]): Vector[StorageCompiledFunction] = {
+    val predicates = models.flatMap(_.operations.collect {
+      case q: CamQueryOp => q.predicate
+      case w: CamWriteOp => w.predicate
+    }).toSet
+    StorageDPIEmitter.functionDefinitions(models).map { f =>
+      StorageFunctionCpp.requireSignature(f)
+      try StorageFunctionCompiler.compile(f, predicates(f.id)) catch {
         case NonFatal(error) => throw new IllegalArgumentException(
           s"Cannot compile Storage function ${f.id.value} (${f.module}) at ${f.source.file}:${f.source.line}", error)
       }
+    }
+  }
+
+  private def artifacts(compiled: Vector[StorageCompiledFunction]): Vector[(String, String)] = {
+    val functions = compiled.map(_.definition)
+    val plans = compiled.flatMap(c => c.plan.map(c.definition.id -> _)).toMap
+    val header = StorageFunctionCpp.header(functions, plans)
+    val bodies = compiled.sortBy(_.definition.id.value).flatMap { c =>
+      val f = c.definition
       Vector(s"function-${f.id.value}.chirrtl.fir" -> f.chirrtl,
-        s"storage_functions/${StorageFunctionCpp.fileName(f.id)}" -> source)
+        s"storage_functions/${StorageFunctionCpp.fileName(f.id)}" -> c.source) ++
+        c.planJson.toVector.map(s"storage_functions/predicate_${f.id.value}.json" -> _)
     }
     bodies ++ (if (functions.nonEmpty) Vector("storage_functions.hpp" -> header) else Vector.empty)
   }
 
-  def emit(functions: Vector[StorageFunctionDef], directory: Path): Unit = {
+  private[IntentionModel] def emit(compiled: Vector[StorageCompiledFunction], directory: Path): Unit = {
     // Finish compilation before replacing any artifacts from an earlier successful run.
-    val expected = artifacts(functions)
+    val expected = artifacts(compiled)
+    val functions = compiled.map(_.definition)
     Files.createDirectories(directory)
     val keep = functions.map(_.id.value.toString).toSet
     val stream = Files.newDirectoryStream(directory, "function-*")
@@ -51,8 +66,9 @@ object StorageFunctionArtifacts {
     }
   }
 
-  def check(functions: Vector[StorageFunctionDef], directory: Path): Unit = {
-    val expected = artifacts(functions)
+  private[IntentionModel] def check(compiled: Vector[StorageCompiledFunction], directory: Path): Unit = {
+    val expected = artifacts(compiled)
+    val functions = compiled.map(_.definition)
     expected.foreach { case (name, value) =>
       val file = directory.resolve(name)
       require(Files.isRegularFile(file) && new String(Files.readAllBytes(file), UTF_8) == value,
