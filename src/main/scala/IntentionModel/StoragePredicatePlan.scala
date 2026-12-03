@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 package IntentionModel
 
-/** Compiler-derived facts; these are regenerated rather than stored as RTL state. */
+/** Compiler-derived facts, regenerated from CHIRRTL and the packed Entry layout.
+  * Fields are sorted physical bit offsets; queryCount names the generated query
+  * helpers whose one-bit results are broadcast once per query before word scans.
+  * These facts are execution metadata rather than additional RTL state.
+  */
 private[IntentionModel] final case class StoragePredicatePlan(fields: Vector[Int], queryCount: Int)
 private[IntentionModel] final case class StorageCompiledFunction(
   definition: StorageFunctionDef, source: String,

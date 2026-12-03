@@ -25,6 +25,12 @@ private[IntentionModel] object StorageFunctionCompiler {
     result.out.text()
   }
 
+  /** Predicate analysis requires the companion CIRCT bitmap-plan interface.
+    * INTENTION_STORAGE_BITMAPS=0 retains ordinary C++ scalar generation for
+    * comparison or use with the earlier scalar-only compiler. An unsupported
+    * decomposition reported by the compiler also retains the original scan;
+    * malformed metadata and compilation failures remain errors.
+    */
   def compile(f: StorageFunctionDef, predicate: Boolean): StorageCompiledFunction = {
     if (!predicate || sys.env.get("INTENTION_STORAGE_BITMAPS").contains("0"))
       return StorageCompiledFunction(f, fromChirrtl(f.chirrtl))
