@@ -25,28 +25,30 @@ private[IntentionModel] object StorageFunctionCompiler {
     result.out.text()
   }
 
-  /** Predicate analysis requires the companion CIRCT bitmap-plan interface.
+  /** Column access and predicate analysis use the same complete Entry layout.
     * INTENTION_STORAGE_BITMAPS=0 retains ordinary C++ scalar generation for
     * comparison or use with the earlier scalar-only compiler. An unsupported
     * decomposition reported by the compiler also retains the original scan;
     * malformed metadata and compilation failures remain errors.
     */
   def compile(f: StorageFunctionDef, predicate: Boolean): StorageCompiledFunction = {
-    if (!predicate || sys.env.get("INTENTION_STORAGE_BITMAPS").contains("0"))
+    if (sys.env.get("INTENTION_STORAGE_BITMAPS").contains("0"))
       return StorageCompiledFunction(f, fromChirrtl(f.chirrtl))
-    require(f.output.shape == UIntType(1), "CAM predicate must return one bit")
+    if (predicate) require(f.output.shape == UIntType(1), "CAM predicate must return one bit")
     val temporary = os.temp.dir(prefix = "intention-predicate-")
     try {
       val plan = temporary / "predicate.json"
-      val fields = f.inputs.head.leaves.filter(_.width == 1).map(_.offset).distinct.sorted
-      val bitOption = if (fields.isEmpty) Vector.empty else
-        Vector(s"--cpp-predicate-bits=${fields.mkString(",")}")
+      val layout = temporary / "layout.json"
+      os.write(layout, ujson.write(StoragePredicatePlan.layout(f)))
+      val predicateOptions = if (predicate)
+        Vector("--cpp-predicate-entry=0", s"--cpp-predicate-plan=$plan") else Vector.empty
       val command = Vector(binary, "-format=fir", "--emit-cpp", "--disable-all-randomization",
-        "--cpp-predicate-entry=0", s"--cpp-predicate-plan=$plan") ++ bitOption
+        s"--cpp-entry-layout=$layout") ++ predicateOptions
       val result = os.proc(command).call(stdin = f.chirrtl, check = false)
-      require(result.exitCode == 0, s"Storage predicate compilation failed:\n${result.err.text()}")
-      val metadata = os.read(plan)
-      StorageCompiledFunction(f, result.out.text(), StoragePredicatePlan.decode(f, metadata), Some(metadata))
+      require(result.exitCode == 0, s"Storage column compilation failed:\n${result.err.text()}")
+      val metadata = if (predicate) Some(os.read(plan)) else None
+      StorageCompiledFunction(f, result.out.text(), metadata.flatMap(StoragePredicatePlan.decode(f, _)),
+        metadata, columns = true)
     } finally os.remove.all(temporary)
   }
 

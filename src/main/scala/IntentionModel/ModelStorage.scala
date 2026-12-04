@@ -447,7 +447,7 @@ object StorageDPIEmitter {
     val storageModels = ordered.map { ir =>
       require(ir.entry.totalWidth <= 64, "DPI entry width must be at most 64 bits")
       require(ir.reset.synchronous && ir.reset.activeHigh, "DPI requires clock-sampled active-high reset semantics")
-      val shape = (Vector(ir.entries, ir.entry.totalWidth) ++ StoragePredicatePlan.usedBits(ir, functions)).mkString(", ")
+      val shape = (Vector(ir.entries) ++ ir.entry.leaves.map(_.width)).mkString(", ")
       s"""using Model_${ir.id.value} = intention::StorageModel<$shape>;
          |static std::array<Model_${ir.id.value}, 2> storage_${ir.id.value};""".stripMargin
     }.mkString("\n")
@@ -499,14 +499,14 @@ object StorageDPIEmitter {
         case op if writeIndices.contains(op.id.value) =>
           val (i, offset, width) = writeIndices(op.id.value)
           Some(s"next.write<$offset, $width>(guard_$i != 0, index_$i, value_$i);")
-        case op: UpdateOp => Some(s"next.update(current, function_guard_${op.id.value} != 0, ${StorageFunctionCpp.name(op.transform)});")
+        case op: UpdateOp => Some(s"next.update(current, function_guard_${op.id.value} != 0, ${StorageFunctionCpp.callable(functions(op.transform))});")
         case op: CamWriteOp =>
           val (_, offset, width) = op.fieldPath.map(StorageLayout.field(ir.entry, _)).getOrElse((ir.entry.shape, 0, ir.entry.totalWidth))
           val params = op.params.indices.map(i => s", function_parameter_${op.id.value}_$i").mkString
           val filtered = functions(op.predicate).plan.nonEmpty
-          val name = StorageFunctionCpp.name(op.predicate)
+          val name = StorageFunctionCpp.callable(functions(op.predicate), residual = filtered)
           if (filtered) Some(s"if (function_guard_${op.id.value} != 0) next.camWriteFiltered<$offset, $width>(current, " +
-            s"intention_candidates_${op.predicate.value}(current$params), true, function_value_${op.id.value}, ${name}_residual$params);")
+            s"intention_candidates_${op.predicate.value}{}(current$params), true, function_value_${op.id.value}, $name$params);")
           else Some(s"next.camWrite<$offset, $width>(current, function_guard_${op.id.value} != 0, function_value_${op.id.value}, $name$params);")
         case _ => None
       }.mkString("\n")
