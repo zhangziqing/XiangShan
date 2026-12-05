@@ -448,7 +448,16 @@ object StorageDPIEmitter {
       require(ir.entry.totalWidth <= 64, "DPI entry width must be at most 64 bits")
       require(ir.reset.synchronous && ir.reset.activeHigh, "DPI requires clock-sampled active-high reset semantics")
       val shape = (Vector(ir.entries) ++ ir.entry.leaves.map(_.width)).mkString(", ")
-      s"""using Model_${ir.id.value} = intention::StorageModel<$shape>;
+      val predicates = ir.operations.collect {
+        case op: CamQueryOp => op.predicate
+        case op: CamWriteOp => op.predicate
+      }.distinct.map(id => s"${StorageFunctionCpp.name(id)}_columns")
+      val model = if (predicates.isEmpty) s"intention::StorageModel<$shape>" else {
+        val fields = s"intention::StorageIndexedFields<${predicates.mkString(", ")}>::value"
+        val widths = ir.entry.leaves.map(_.width).mkString(", ")
+        s"intention::StorageModelWithIndices<${ir.entries}, $fields, $widths>"
+      }
+      s"""using Model_${ir.id.value} = $model;
          |static std::array<Model_${ir.id.value}, 2> storage_${ir.id.value};""".stripMargin
     }.mkString("\n")
     val readFunctions = ordered.filter(_.operations.exists(_.isInstanceOf[ReadOp])).map { ir =>

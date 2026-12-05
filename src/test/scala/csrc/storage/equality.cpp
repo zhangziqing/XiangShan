@@ -4,6 +4,14 @@
 #include <cassert>
 #include <random>
 
+struct IndexedKey { static constexpr std::uint64_t indexed_fields = 2; };
+struct OtherKey { static constexpr std::uint64_t indexed_fields = 4; };
+static_assert(intention::StorageIndexedFields<IndexedKey, OtherKey, IndexedKey>::value == 6);
+static_assert(intention::StorageIndexedFields<int>::value == 0);
+static_assert(!std::is_copy_constructible_v<intention::StorageEqualityIndex<65>>);
+using Unindexed = intention::StorageModel<65, 16, 16, 1>;
+static_assert(sizeof(Unindexed) == sizeof(Unindexed::State));
+
 struct EqualPredicate {
   std::size_t *evaluations;
   template<class State> auto candidates(const State &state, std::uint64_t key) const {
@@ -17,7 +25,7 @@ struct EqualPredicate {
 };
 
 template<std::size_t N> void checkStorage() {
-  using Model = intention::StorageModel<N, 1, 8, 7>;
+  using Model = intention::StorageModelWithIndices<N, 6, 1, 8, 7>;
   Model state;
   std::array<std::uint64_t, N> reference{};
   std::mt19937_64 random(N);
@@ -102,7 +110,7 @@ template<std::size_t N> void checkStorage() {
 }
 
 template<unsigned Width> void checkWidth() {
-  intention::StorageModel<65, Width> state;
+  intention::StorageModelWithIndices<65, Width == 1 ? 0 : 1, Width> state;
   constexpr auto maximum = intention::mask(Width);
   state.template write<0, Width>(true, 0, maximum);
   state.template write<0, Width>(true, 64, maximum);
@@ -115,6 +123,60 @@ template<unsigned Width> void checkWidth() {
   copy.template write<0, Width>(true, 64, 0);
   assert(copy.template equal<0>(maximum).none());
   assert(state.template equal<0>(maximum).count() == 1);
+}
+
+template<std::size_t N> void checkCycleSynchronization() {
+  using Model = intention::StorageModelWithIndices<N, 1, 8, 16>;
+  std::array<Model, 2> storage;
+  std::array<std::uint64_t, N> reference{};
+  std::mt19937_64 random(N);
+  for (unsigned cycle = 0; cycle < 600; ++cycle) {
+    auto &current = storage[cycle % 2];
+    auto &next = storage[(cycle + 1) % 2];
+    const auto check = [&](const auto &state, const auto &values) {
+      for (unsigned key = 0; key <= 16; ++key) {
+        typename Model::Mask expected;
+        for (std::size_t i = 0; i < N; ++i) expected[i] = (values[i] & 255) == key;
+        assert(state.template equal<0>(key) == expected);
+      }
+      for (std::size_t i = 0; i < N; ++i) assert(state.read(i) == values[i]);
+    };
+    check(current, reference);
+    next = current;
+    auto updated = reference;
+    for (unsigned j = 0; j < 4; ++j) {
+      const auto i = random() % N;
+      const auto key = random() % 17;
+      next.template write<0, 8>(true, i, key);
+      updated[i] = (updated[i] & ~std::uint64_t{255}) | key;
+      // A changed key can return to its base value in the same cycle.
+      if (j == 1) {
+        next.template write<0, 8>(true, i, reference[i]);
+        updated[i] = reference[i];
+      }
+      const auto payload = random() & 65535;
+      next.template write<8, 16>(true, i, payload);
+      updated[i] = (updated[i] & 255) | (payload << 8);
+    }
+    if (cycle % 31 == 0) {
+      next.update(current, true, [](const auto &, std::size_t) { return 0; });
+      updated.fill(0);
+    }
+    check(current, reference);
+    check(next, updated);
+    if (cycle % 17 == 0) {
+      // Independent snapshots and overwriting an unrelated destination must
+      // use the general reconciliation path, not an unrelated delta journal.
+      Model snapshot = current;
+      snapshot = next;
+      const auto *same = &snapshot;
+      snapshot = *same;
+      check(snapshot, updated);
+      snapshot = current;
+      check(snapshot, reference);
+    }
+    reference = updated;
+  }
 }
 
 int main() {
@@ -131,4 +193,7 @@ int main() {
   checkWidth<32>();
   checkWidth<63>();
   checkWidth<64>();
+  checkCycleSynchronization<1>();
+  checkCycleSynchronization<65>();
+  checkCycleSynchronization<129>();
 }
