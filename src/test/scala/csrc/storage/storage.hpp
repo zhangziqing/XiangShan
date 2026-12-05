@@ -10,6 +10,13 @@
 #include <utility>
 
 namespace intention {
+template<class, class Predicate, class State, class... Parameters>
+struct StorageHasCandidates : std::false_type {};
+template<class Predicate, class State, class... Parameters>
+struct StorageHasCandidates<std::void_t<decltype(std::declval<Predicate>().candidates(
+  std::declval<const State &>(), std::declval<Parameters>()...))>,
+  Predicate, State, Parameters...> : std::true_type {};
+
 constexpr std::uint64_t mask(unsigned width) {
   return width == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << width) - 1;
 }
@@ -173,6 +180,8 @@ public:
   }
   template<class Predicate, class... Parameters>
   bool camAny(Predicate predicate, Parameters... parameters) const {
+    if constexpr (StorageHasCandidates<void, Predicate, StorageModel, Parameters...>::value)
+      return camAnyFiltered(predicate.candidates(*this, parameters...), predicate, parameters...);
     for (std::size_t i = 0; i < Entries; ++i)
       if (invoke(predicate, i, parameters...) != 0) return true;
     return false;
@@ -180,11 +189,18 @@ public:
   template<class Predicate, class... Parameters>
   std::array<bool, Entries> camHitVec(Predicate predicate, Parameters... parameters) const {
     std::array<bool, Entries> result{};
+    if constexpr (StorageHasCandidates<void, Predicate, StorageModel, Parameters...>::value) {
+      const auto hits = camHitMask(predicate, parameters...);
+      for (std::size_t i = 0; i < Entries; ++i) result[i] = hits[i];
+      return result;
+    }
     for (std::size_t i = 0; i < Entries; ++i) result[i] = invoke(predicate, i, parameters...) != 0;
     return result;
   }
   template<class Predicate, class... Parameters>
   Mask camHitMask(Predicate predicate, Parameters... parameters) const {
+    if constexpr (StorageHasCandidates<void, Predicate, StorageModel, Parameters...>::value)
+      return camHitMaskFiltered(predicate.candidates(*this, parameters...), predicate, parameters...);
     Mask result{};
     for (std::size_t i = 0; i < Entries; ++i)
       result[i] = invoke(predicate, i, parameters...) != 0;
@@ -192,6 +208,8 @@ public:
   }
   template<class Predicate, class Consumer, class... Parameters>
   void camHitIdxInto(Predicate predicate, Consumer consume, Parameters... parameters) const {
+    if constexpr (StorageHasCandidates<void, Predicate, StorageModel, Parameters...>::value)
+      return camHitIdxIntoFiltered(predicate.candidates(*this, parameters...), predicate, consume, parameters...);
     std::size_t rank = 0;
     for (std::size_t i = 0; i < Entries; ++i)
       if (invoke(predicate, i, parameters...) != 0) consume(rank++, i);
@@ -210,6 +228,8 @@ public:
   };
   template<std::size_t MaxHits, class Predicate, class Consumer, class... Parameters>
   bool camReadInto(Predicate predicate, Consumer consume, Parameters... parameters) const {
+    if constexpr (StorageHasCandidates<void, Predicate, StorageModel, Parameters...>::value)
+      return camReadIntoFiltered<MaxHits>(predicate.candidates(*this, parameters...), predicate, consume, parameters...);
     static_assert(MaxHits > 0 && MaxHits <= Entries, "invalid CAM hit bound");
     bool overflow = false;
     std::size_t rank = 0;
@@ -233,6 +253,9 @@ public:
   void camWrite(const StorageModel &current, bool enabled, std::uint64_t value,
                 Predicate predicate, Parameters... parameters) {
     if (!enabled) return;
+    if constexpr (StorageHasCandidates<void, Predicate, StorageModel, Parameters...>::value)
+      return camWriteFiltered<Offset, FieldWidth>(current, predicate.candidates(current, parameters...),
+        true, value, predicate, parameters...);
     for (std::size_t i = 0; i < Entries; ++i)
       write<Offset, FieldWidth>(current.invoke(predicate, i, parameters...) != 0, i, value);
   }

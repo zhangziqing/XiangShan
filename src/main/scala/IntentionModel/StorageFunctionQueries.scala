@@ -3,16 +3,13 @@ package IntentionModel
 
 object StorageFunctionQueries {
   def name(storage: StorageId, op: OpId): String = s"intention_storage_query_${storage.value}_${op.value}"
-  private[IntentionModel] def cpp(ir: StorageIR,
-    functions: Map[FunctionId, StorageCompiledFunction] = Map.empty): String = ir.operations.collect {
-    case op: ForeachOp => emit(ir, op.id, op.transform, Vector.empty, op.results, None, false,
-      functions.get(op.transform).exists(_.columns))
-    case op: CamQueryOp => emit(ir, op.id, op.predicate, op.params, op.results, Some(op.query),
-      functions.get(op.predicate).exists(_.plan.nonEmpty), functions.get(op.predicate).exists(_.columns))
+  private[IntentionModel] def cpp(ir: StorageIR): String = ir.operations.collect {
+    case op: ForeachOp => emit(ir, op.id, op.transform, Vector.empty, op.results, None)
+    case op: CamQueryOp => emit(ir, op.id, op.predicate, op.params, op.results, Some(op.query))
   }.mkString("\n")
   private def emit(
     ir: StorageIR, op: OpId, function: FunctionId, params: Vector[Operand],
-    results: Vector[ValueId], query: Option[CamQuery], filtered: Boolean, columns: Boolean
+    results: Vector[ValueId], query: Option[CamQuery]
   ): String = {
     val types = ir.values.map(v => v.id -> v.tpe).toMap
     val widths = results.map(r => StorageLayout.width(types(r)))
@@ -21,17 +18,13 @@ object StorageFunctionQueries {
       (0 until packing.words).map(i => s", unsigned long long *word_$i").mkString
     val values = Map(
       "storage" -> s"storage_${ir.id.value}[epoch != 0]",
-      "callback" -> (StorageFunctionCpp.name(function) + (if (filtered) "_residual" else "") +
-        (if (columns) "_columns{}" else "")),
+      "callback" -> (StorageFunctionCpp.name(function) + "_columns{}"),
       "parameters" -> params.indices.map(i => s", parameter_$i").mkString,
       "width" -> widths.head.toString,
       "clear" -> (0 until packing.words).map(i => s"*word_$i = 0;").mkString("\n"),
       "cases" -> (0 until packing.words).map(i => s"case $i: *word_$i |= bits; break;").mkString("\n"),
       "outputs" -> (0 until packing.words).map(i =>
-        s"*word_$i = Model_${ir.id.value}::maskWord<$i>(mask);").mkString("\n"),
-      "filter" -> (if (filtered) s"intention_candidates_${function.value}{}(storage_${ir.id.value}[epoch != 0]" +
-        params.indices.map(i => s", parameter_$i").mkString + "), " else ""),
-      "suffix" -> (if (filtered) "Filtered" else "")
+        s"*word_$i = Model_${ir.id.value}::maskWord<$i>(mask);").mkString("\n")
     )
     val (template, bindings) = query match {
       case None => "foreach" -> values
@@ -70,13 +63,13 @@ private object StorageFunctionQueryTemplates {
       |}""".stripMargin,
     "foreach" -> packed("""${storage}.foreachInto(${callback},
       |  [&](std::size_t, std::uint64_t value) { append(value, ${width}); }${parameters});""".stripMargin),
-    "camAny" -> packed("append(${storage}.camAny${suffix}(${filter}${callback}${parameters}), 1);"),
-    "camHitVector" -> """const auto mask = ${storage}.camHitMask${suffix}(${filter}${callback}${parameters});
+    "camAny" -> packed("append(${storage}.camAny(${callback}${parameters}), 1);"),
+    "camHitVector" -> """const auto mask = ${storage}.camHitMask(${callback}${parameters});
       |  ${outputs}
       |  *overflow = 0;""".stripMargin,
-    "camHitIndices" -> packed("""${storage}.camHitIdxInto${suffix}(${filter}${callback},
+    "camHitIndices" -> packed("""${storage}.camHitIdxInto(${callback},
       |  [&](std::size_t, std::uint64_t value) { append(value, ${width}); }${parameters});""".stripMargin),
-    "camRead" -> packed("""*overflow = ${storage}.camReadInto${suffix}<${maxHits}>(${filter}${callback},
+    "camRead" -> packed("""*overflow = ${storage}.camReadInto<${maxHits}>(${callback},
       |  [&](std::size_t, std::uint64_t value, bool hit) {
       |    append(value, ${width}); append(hit, 1);
       |  }${parameters});""".stripMargin)

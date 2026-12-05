@@ -503,11 +503,8 @@ object StorageDPIEmitter {
         case op: CamWriteOp =>
           val (_, offset, width) = op.fieldPath.map(StorageLayout.field(ir.entry, _)).getOrElse((ir.entry.shape, 0, ir.entry.totalWidth))
           val params = op.params.indices.map(i => s", function_parameter_${op.id.value}_$i").mkString
-          val filtered = functions(op.predicate).plan.nonEmpty
-          val name = StorageFunctionCpp.callable(functions(op.predicate), residual = filtered)
-          if (filtered) Some(s"if (function_guard_${op.id.value} != 0) next.camWriteFiltered<$offset, $width>(current, " +
-            s"intention_candidates_${op.predicate.value}{}(current$params), true, function_value_${op.id.value}, $name$params);")
-          else Some(s"next.camWrite<$offset, $width>(current, function_guard_${op.id.value} != 0, function_value_${op.id.value}, $name$params);")
+          val name = StorageFunctionCpp.callable(functions(op.predicate))
+          Some(s"next.camWrite<$offset, $width>(current, function_guard_${op.id.value} != 0, function_value_${op.id.value}, $name$params);")
         case _ => None
       }.mkString("\n")
       s"""extern "C" void ${cycleName(ir.id)}(svBit epoch$args) {
@@ -526,7 +523,7 @@ object StorageDPIEmitter {
        |$storageModels
        |$readFunctions
        |$readBatches
-       |${ordered.map(ir => StorageFunctionQueries.cpp(ir, functions)).mkString("\n")}
+       |${ordered.map(ir => StorageFunctionQueries.cpp(ir)).mkString("\n")}
        |$cycleFunctions
        |""".stripMargin
   }

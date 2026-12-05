@@ -44,10 +44,10 @@ private[IntentionModel] class StorageFunctionModule[T <: Data, R <: Data](
   private val prototypes = prototype +: parameters
   private val layouts = prototypes.map(StorageLayout.fromData)
   require(layouts.forall(_.totalWidth <= 64), "function inputs must fit in 64 bits")
-  val arguments: Vector[UInt] = layouts.zipWithIndex.map { case (layout, i) =>
-    IO(Input(UInt(layout.totalWidth.W))).suggestName(s"argument_$i")
+  private val input = IO(Input(prototype)).suggestName("argument_0")
+  val arguments: Vector[Data] = Vector(input) ++ layouts.tail.zipWithIndex.map { case (layout, i) =>
+    IO(Input(UInt(layout.totalWidth.W))).suggestName(s"argument_${i + 1}")
   }
-  private val input = arguments.head.asTypeOf(prototype)
   private val params = arguments.tail.zip(parameters).map { case (argument, p) => argument.asTypeOf(p).readOnly }
   private val raw = callback(input.readOnly, params)
   private val normalized = normalize.map { make =>

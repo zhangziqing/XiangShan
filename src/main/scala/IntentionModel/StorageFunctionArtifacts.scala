@@ -33,14 +33,12 @@ object StorageFunctionArtifacts {
 
   private def artifacts(compiled: Vector[StorageCompiledFunction]): Vector[(String, String)] = {
     val functions = compiled.map(_.definition)
-    val plans = compiled.flatMap(c => c.plan.map(c.definition.id -> _)).toMap
-    val header = StorageFunctionCpp.header(functions, plans,
-      compiled.filter(_.columns).map(_.definition.id).toSet)
+    val header = StorageFunctionCpp.header(functions,
+      compiled.filter(_.predicate).map(_.definition.id).toSet)
     val bodies = compiled.sortBy(_.definition.id.value).flatMap { c =>
       val f = c.definition
       Vector(s"function-${f.id.value}.chirrtl.fir" -> f.chirrtl,
-        s"storage_functions/${StorageFunctionCpp.fileName(f.id)}" -> c.source) ++
-        c.planJson.toVector.map(s"storage_functions/predicate_${f.id.value}.json" -> _)
+        s"storage_functions/${StorageFunctionCpp.fileName(f.id)}" -> c.source)
     }
     bodies ++ (if (functions.nonEmpty) Vector("storage_functions.hpp" -> header) else Vector.empty)
   }

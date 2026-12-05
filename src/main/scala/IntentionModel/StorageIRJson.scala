@@ -58,7 +58,7 @@ object StorageIRJson {
       "callback expression lowering is not implemented")
     val ir = read[StorageIR](data)
     validateDecoded(ir)
-    ir
+    ir.copy(functions = ir.functions.map(StorageFunctionIR.importEntry))
   }
 
   // Serialized descriptors bypass the typed capture API.

@@ -3,6 +3,10 @@ package IntentionModel
 
 import firrtl.{ir => F}
 
+private[IntentionModel] final case class StorageCompiledFunction(
+  definition: StorageFunctionDef, source: String, predicate: Boolean
+)
+
 /** Validate captured functions, then compile them with the pinned CIRCT C++ backend. */
 private[IntentionModel] object StorageFunctionCompiler {
   private lazy val binary: String = {
@@ -25,31 +29,16 @@ private[IntentionModel] object StorageFunctionCompiler {
     result.out.text()
   }
 
-  /** Column access and predicate analysis use the same complete Entry layout.
-    * INTENTION_STORAGE_BITMAPS=0 retains ordinary C++ scalar generation for
-    * comparison or use with the earlier scalar-only compiler. An unsupported
-    * decomposition reported by the compiler also retains the original scan;
-    * malformed metadata and compilation failures remain errors.
-    */
+  /** Compile the contract once. Filtering and scan fallback stay in generated C++. */
   def compile(f: StorageFunctionDef, predicate: Boolean): StorageCompiledFunction = {
-    if (sys.env.get("INTENTION_STORAGE_BITMAPS").contains("0"))
-      return StorageCompiledFunction(f, fromChirrtl(f.chirrtl))
     if (predicate) require(f.output.shape == UIntType(1), "CAM predicate must return one bit")
-    val temporary = os.temp.dir(prefix = "intention-predicate-")
-    try {
-      val plan = temporary / "predicate.json"
-      val layout = temporary / "layout.json"
-      os.write(layout, ujson.write(StoragePredicatePlan.layout(f)))
-      val predicateOptions = if (predicate)
-        Vector("--cpp-predicate-entry=0", s"--cpp-predicate-plan=$plan") else Vector.empty
-      val command = Vector(binary, "-format=fir", "--emit-cpp", "--disable-all-randomization",
-        s"--cpp-entry-layout=$layout") ++ predicateOptions
-      val result = os.proc(command).call(stdin = f.chirrtl, check = false)
-      require(result.exitCode == 0, s"Storage column compilation failed:\n${result.err.text()}")
-      val metadata = if (predicate) Some(os.read(plan)) else None
-      StorageCompiledFunction(f, result.out.text(), metadata.flatMap(StoragePredicatePlan.decode(f, _)),
-        metadata, columns = true)
-    } finally os.remove.all(temporary)
+    val options = if (!predicate) Vector.empty else Vector("--cpp-predicate") ++
+      (if (sys.env.get("INTENTION_STORAGE_BITMAPS").contains("0")) Vector("--cpp-disable-filter")
+       else Vector.empty)
+    val command = Vector(binary, "-format=fir", "--emit-cpp", "--disable-all-randomization") ++ options
+    val result = os.proc(command).call(stdin = f.chirrtl, check = false)
+    require(result.exitCode == 0, s"Storage function compilation failed:\n${result.err.text()}")
+    StorageCompiledFunction(f, result.out.text(), predicate)
   }
 
   private def unsupported(value: Any): Nothing =

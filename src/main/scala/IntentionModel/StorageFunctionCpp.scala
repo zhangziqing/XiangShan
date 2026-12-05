@@ -5,9 +5,8 @@ package IntentionModel
 object StorageFunctionCpp {
   def name(id: FunctionId): String = s"intention_function_${id.value}"
   private[IntentionModel] def fileName(id: FunctionId): String = s"function_${id.value}.hpp"
-  private[IntentionModel] def callable(f: StorageCompiledFunction, residual: Boolean = false): String =
-    name(f.definition.id) + (if (residual) "_residual" else "") +
-      (if (f.columns) "_columns{}" else "")
+  private[IntentionModel] def callable(f: StorageCompiledFunction): String =
+    name(f.definition.id) + "_columns{}"
   private def mask(width: Int): String =
     s"UINT64_C(0x${((BigInt(1) << width) - 1).toString(16)})"
 
@@ -29,23 +28,16 @@ object StorageFunctionCpp {
   }
 
   private[IntentionModel] def header(functions: Vector[StorageFunctionDef],
-    plans: Map[FunctionId, StoragePredicatePlan] = Map.empty,
-    columns: Set[FunctionId] = Set.empty): String = {
+    predicates: Set[FunctionId] = Set.empty): String = {
     require(functions.map(_.id).distinct.size == functions.size, "duplicate function ID")
     require(functions.map(_.module).distinct.size == functions.size, "duplicate function module")
     functions.foreach(requireSignature)
     val ordered = functions.sortBy(_.id.value)
     val includes = ordered.map(f =>
       s"#include \"storage_functions/${fileName(f.id)}\"").mkString("\n")
-    require(plans.keySet.subsetOf(columns), "predicate plans require column functions")
     val wrappers = ordered.map { f =>
-      function(f) + (if (columns(f.id))
-        s"\nusing ${name(f.id)}_columns = columns_${f.module};" else "") +
-        plans.get(f.id).map { _ =>
-          "\n" + function(f, "_residual") +
-            s"\nusing ${name(f.id)}_residual_columns = columns_${f.module}_residual;" +
-            s"\nusing intention_candidates_${f.id.value} = candidates_${f.module};"
-        }.getOrElse("")
+      val generated = (if (predicates(f.id)) "predicate_" else "columns_") + f.module
+      function(f) + s"\nusing ${name(f.id)}_columns = $generated;"
     }.mkString("\n")
     s"""// Generated pure combinational functions. Do not edit.
        |#pragma once
