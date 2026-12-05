@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace intention {
 template<class, class Predicate, class State, class... Parameters>
@@ -33,6 +35,43 @@ template<std::size_t Entries, unsigned Width>
 using StorageColumn = std::conditional_t<Width == 1, std::bitset<Entries>,
   std::array<StorageScalar<Width>, Entries>>;
 
+/** A value-to-indices multimap. Zero entries are implicit, including at reset.
+  * Bucket order is private; the returned mask preserves ascending CAM priority.
+  */
+template<std::size_t Entries>
+class StorageEqualityIndex {
+  std::unordered_map<std::uint64_t, std::vector<std::size_t>> buckets_;
+  std::array<std::size_t, Entries> positions_{};
+  std::bitset<Entries> nonzero_{};
+public:
+  void replace(std::size_t index, std::uint64_t before, std::uint64_t after) {
+    if (before == after) return;
+    if (before != 0) {
+      auto found = buckets_.find(before);
+      auto &indices = found->second;
+      const auto last = indices.back();
+      indices[positions_[index]] = last;
+      positions_[last] = positions_[index];
+      indices.pop_back();
+      if (indices.empty()) buckets_.erase(found);
+    }
+    if (after != 0) {
+      auto &indices = buckets_[after];
+      positions_[index] = indices.size();
+      indices.push_back(index);
+    }
+    nonzero_[index] = after != 0;
+  }
+  std::bitset<Entries> equal(std::uint64_t value) const {
+    if (value == 0) return ~nonzero_;
+    std::bitset<Entries> matches;
+    auto found = buckets_.find(value);
+    if (found != buckets_.end())
+      for (auto index : found->second) matches[index] = true;
+    return matches;
+  }
+};
+
 template<std::size_t Entries, unsigned... FieldWidths>
 class StorageModel {
   static constexpr unsigned Width = (FieldWidths + ... + 0);
@@ -55,6 +94,17 @@ public:
   template<std::size_t Field> std::uint64_t field(std::size_t index) const {
     return index < Entries ? std::uint64_t(column<Field>()[index]) : 0;
   }
+  /** Keys use the field's unsigned bit representation, including SInt fields.
+    * An out-of-width key cannot match. Queries never scan the entry columns.
+    */
+  template<std::size_t Field> Mask equal(std::uint64_t value) const {
+    constexpr unsigned widths[]{FieldWidths...};
+    static_assert(Field < sizeof...(FieldWidths), "invalid column");
+    if ((value & ~mask(widths[Field])) != 0) return {};
+    if constexpr (widths[Field] == 1)
+      return value ? column<Field>() : ~column<Field>();
+    else return std::get<Field>(equalities_).equal(value);
+  }
   template<std::size_t Word> static std::uint64_t maskWord(const Mask &value) {
     static_assert(Word < MaskWords, "invalid mask word");
     if constexpr (Entries <= 64) return value.to_ullong();
@@ -62,6 +112,8 @@ public:
   }
 private:
   State state_{};
+  std::tuple<std::conditional_t<FieldWidths == 1, std::tuple<>,
+    StorageEqualityIndex<Entries>>...> equalities_{};
   template<std::size_t... Field>
   std::uint64_t gather(std::size_t index, std::index_sequence<Field...>) const {
     return ((field<Field>(index) << fieldOffset<Field>()) | ...);
@@ -77,8 +129,11 @@ private:
       constexpr auto selected = mask(high - low) << (low - begin);
       auto bits = (value >> (low - Offset)) & mask(high - low);
       auto &values = std::get<Field>(state_);
-      values[index] = static_cast<StorageScalar<widths[Field]>>(
-        (field<Field>(index) & ~selected) | (bits << (low - begin)));
+      const auto before = field<Field>(index);
+      const auto after = (before & ~selected) | (bits << (low - begin));
+      if constexpr (widths[Field] != 1)
+        std::get<Field>(equalities_).replace(index, before, after);
+      values[index] = static_cast<StorageScalar<widths[Field]>>(after);
     }
   }
   template<unsigned Offset, unsigned FieldWidth, std::size_t... Field>
