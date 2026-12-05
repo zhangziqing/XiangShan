@@ -29,6 +29,30 @@ template<class... Predicates>
 struct StorageIndexedFields : std::integral_constant<std::uint64_t,
   (StoragePredicateFields<Predicates>::value | ... | std::uint64_t{0})> {};
 
+
+/** Generated field membership is independent of host word width. */
+template<std::uint64_t Mask> struct StorageFieldMask {
+  template<std::size_t Field> static constexpr bool contains() {
+    if constexpr (Field < 64) return ((Mask >> Field) & 1) != 0;
+    else return false;
+  }
+};
+template<class Predicate, class = void> struct StoragePredicateFieldSet
+  : StorageFieldMask<StoragePredicateFields<Predicate>::value> {};
+template<class Predicate> struct StoragePredicateFieldSet<Predicate,
+  std::void_t<decltype(Predicate::indexed(std::size_t{}))>> {
+  template<std::size_t Field> static constexpr bool contains() { return Predicate::indexed(Field); }
+};
+template<class... Predicates> struct StorageIndexedFieldSet {
+  template<std::size_t Field> static constexpr bool contains() {
+    return (StoragePredicateFieldSet<Predicates>::template contains<Field>() || ... || false);
+  }
+};
+template<class Set, std::size_t... Field>
+constexpr bool storageHasIndices(std::index_sequence<Field...>) {
+  return (Set::template contains<Field>() || ... || false);
+}
+
 constexpr std::uint64_t mask(unsigned width) {
   return width == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << width) - 1;
 }
@@ -88,11 +112,11 @@ public:
 /** Only declared equality columns own indices. The journal describes changes
   * since assignment from parent; it contains each changed entry at most once.
   */
-template<std::size_t Entries, std::uint64_t IndexedFields, unsigned... FieldWidths>
+template<std::size_t Entries, class IndexedFields, bool HasIndices, unsigned... FieldWidths>
 struct StorageIndexState {
   template<std::size_t... Field>
   static auto columns(std::index_sequence<Field...>) -> std::tuple<
-    std::conditional_t<(FieldWidths > 1 && ((IndexedFields >> Field) & 1)),
+    std::conditional_t<(FieldWidths > 1 && IndexedFields::template contains<Field>()),
       StorageEqualityIndex<Entries>, std::integral_constant<std::size_t, Field>>...>;
   decltype(columns(std::make_index_sequence<sizeof...(FieldWidths)>{})) equalities{};
   // Identity distinguishes independent objects even when their addresses recur.
@@ -111,31 +135,32 @@ struct StorageIndexState {
     ++version;
   }
 };
-template<std::size_t Entries, unsigned... FieldWidths>
-struct StorageIndexState<Entries, 0, FieldWidths...> {};
+template<std::size_t Entries, class IndexedFields, unsigned... FieldWidths>
+struct StorageIndexState<Entries, IndexedFields, false, FieldWidths...> {};
 
-template<std::size_t Entries, std::uint64_t IndexedFields, unsigned... FieldWidths>
-class StorageModelWithIndices : private StorageIndexState<Entries, IndexedFields, FieldWidths...> {
+template<std::size_t Entries, class IndexedFields, unsigned... FieldWidths>
+class StorageModelWithIndexSet : private StorageIndexState<Entries, IndexedFields,
+  storageHasIndices<IndexedFields>(std::make_index_sequence<sizeof...(FieldWidths)>{}), FieldWidths...> {
   static constexpr unsigned Width = (FieldWidths + ... + 0);
   static_assert(Entries > 0 && sizeof...(FieldWidths) > 0 && Width <= 64,
                 "invalid storage shape");
   static_assert(((FieldWidths > 0 && FieldWidths <= 64) && ...), "invalid field width");
-  static_assert((IndexedFields & mask(sizeof...(FieldWidths))) == IndexedFields, "invalid indexed columns");
   using Fields = std::index_sequence_for<std::integral_constant<unsigned, FieldWidths>...>;
-  using Indices = StorageIndexState<Entries, IndexedFields, FieldWidths...>;
+  static constexpr bool HasIndices = storageHasIndices<IndexedFields>(Fields{});
+  using Indices = StorageIndexState<Entries, IndexedFields, HasIndices, FieldWidths...>;
   template<std::size_t Field> static constexpr bool indexed() {
     constexpr unsigned widths[]{FieldWidths...};
-    return widths[Field] > 1 && ((IndexedFields >> Field) & 1);
+    return widths[Field] > 1 && IndexedFields::template contains<Field>();
   }
 public:
   using State = std::tuple<StorageColumn<Entries, FieldWidths>...>;
   using Mask = std::bitset<Entries>;
   static constexpr std::size_t MaskWords = (Entries + 63) / 64;
-  StorageModelWithIndices() = default;
-  StorageModelWithIndices(const StorageModelWithIndices &current) { *this = current; }
-  StorageModelWithIndices &operator=(const StorageModelWithIndices &current) {
+  StorageModelWithIndexSet() = default;
+  StorageModelWithIndexSet(const StorageModelWithIndexSet &current) { *this = current; }
+  StorageModelWithIndexSet &operator=(const StorageModelWithIndexSet &current) {
     if (this == &current) return *this;
-    if constexpr (IndexedFields != 0) {
+    if constexpr (HasIndices) {
       auto &next = static_cast<Indices &>(*this);
       const auto &source = static_cast<const Indices &>(current);
       // Consecutive cycle buffers share a known base. Synchronize only entries
@@ -190,7 +215,7 @@ public:
 private:
   State state_{};
   template<std::size_t... Field>
-  void synchronize(const StorageModelWithIndices &current, std::size_t index,
+  void synchronize(const StorageModelWithIndexSet &current, std::size_t index,
                    std::index_sequence<Field...>) {
     ([&] {
       if constexpr (indexed<Field>())
@@ -298,7 +323,7 @@ public:
     return overflow;
   }
   template<unsigned Offset, unsigned FieldWidth, class Predicate, class... Parameters>
-  void camWriteFiltered(const StorageModelWithIndices &current, const Mask &candidates, bool enabled,
+  void camWriteFiltered(const StorageModelWithIndexSet &current, const Mask &candidates, bool enabled,
                         std::uint64_t value, Predicate predicate, Parameters... parameters) {
     if (!enabled) return;
     current.visitCandidates(candidates, [&](std::size_t i) {
@@ -313,13 +338,13 @@ public:
     return result;
   }
   template<class Function>
-  void update(const StorageModelWithIndices &current, bool enabled, Function function) {
+  void update(const StorageModelWithIndexSet &current, bool enabled, Function function) {
     if (!enabled) return;
     for (std::size_t i = 0; i < Entries; ++i) write<0, Width>(true, i, current.invoke(function, i));
   }
   template<class Predicate, class... Parameters>
   bool camAny(Predicate predicate, Parameters... parameters) const {
-    if constexpr (StorageHasCandidates<void, Predicate, StorageModelWithIndices, Parameters...>::value)
+    if constexpr (StorageHasCandidates<void, Predicate, StorageModelWithIndexSet, Parameters...>::value)
       return camAnyFiltered(predicate.candidates(*this, parameters...), predicate, parameters...);
     for (std::size_t i = 0; i < Entries; ++i)
       if (invoke(predicate, i, parameters...) != 0) return true;
@@ -328,7 +353,7 @@ public:
   template<class Predicate, class... Parameters>
   std::array<bool, Entries> camHitVec(Predicate predicate, Parameters... parameters) const {
     std::array<bool, Entries> result{};
-    if constexpr (StorageHasCandidates<void, Predicate, StorageModelWithIndices, Parameters...>::value) {
+    if constexpr (StorageHasCandidates<void, Predicate, StorageModelWithIndexSet, Parameters...>::value) {
       const auto hits = camHitMask(predicate, parameters...);
       for (std::size_t i = 0; i < Entries; ++i) result[i] = hits[i];
       return result;
@@ -338,7 +363,7 @@ public:
   }
   template<class Predicate, class... Parameters>
   Mask camHitMask(Predicate predicate, Parameters... parameters) const {
-    if constexpr (StorageHasCandidates<void, Predicate, StorageModelWithIndices, Parameters...>::value)
+    if constexpr (StorageHasCandidates<void, Predicate, StorageModelWithIndexSet, Parameters...>::value)
       return camHitMaskFiltered(predicate.candidates(*this, parameters...), predicate, parameters...);
     Mask result{};
     for (std::size_t i = 0; i < Entries; ++i)
@@ -347,7 +372,7 @@ public:
   }
   template<class Predicate, class Consumer, class... Parameters>
   void camHitIdxInto(Predicate predicate, Consumer consume, Parameters... parameters) const {
-    if constexpr (StorageHasCandidates<void, Predicate, StorageModelWithIndices, Parameters...>::value)
+    if constexpr (StorageHasCandidates<void, Predicate, StorageModelWithIndexSet, Parameters...>::value)
       return camHitIdxIntoFiltered(predicate.candidates(*this, parameters...), predicate, consume, parameters...);
     std::size_t rank = 0;
     for (std::size_t i = 0; i < Entries; ++i)
@@ -367,7 +392,7 @@ public:
   };
   template<std::size_t MaxHits, class Predicate, class Consumer, class... Parameters>
   bool camReadInto(Predicate predicate, Consumer consume, Parameters... parameters) const {
-    if constexpr (StorageHasCandidates<void, Predicate, StorageModelWithIndices, Parameters...>::value)
+    if constexpr (StorageHasCandidates<void, Predicate, StorageModelWithIndexSet, Parameters...>::value)
       return camReadIntoFiltered<MaxHits>(predicate.candidates(*this, parameters...), predicate, consume, parameters...);
     static_assert(MaxHits > 0 && MaxHits <= Entries, "invalid CAM hit bound");
     bool overflow = false;
@@ -389,10 +414,10 @@ public:
     return result;
   }
   template<unsigned Offset, unsigned FieldWidth, class Predicate, class... Parameters>
-  void camWrite(const StorageModelWithIndices &current, bool enabled, std::uint64_t value,
+  void camWrite(const StorageModelWithIndexSet &current, bool enabled, std::uint64_t value,
                 Predicate predicate, Parameters... parameters) {
     if (!enabled) return;
-    if constexpr (StorageHasCandidates<void, Predicate, StorageModelWithIndices, Parameters...>::value)
+    if constexpr (StorageHasCandidates<void, Predicate, StorageModelWithIndexSet, Parameters...>::value)
       return camWriteFiltered<Offset, FieldWidth>(current, predicate.candidates(current, parameters...),
         true, value, predicate, parameters...);
     for (std::size_t i = 0; i < Entries; ++i)
@@ -406,6 +431,8 @@ public:
   }
 };
 
+template<std::size_t Entries, std::uint64_t IndexedFields, unsigned... FieldWidths>
+using StorageModelWithIndices = StorageModelWithIndexSet<Entries, StorageFieldMask<IndexedFields>, FieldWidths...>;
 template<std::size_t Entries, unsigned... FieldWidths>
 using StorageModel = StorageModelWithIndices<Entries, 0, FieldWidths...>;
 

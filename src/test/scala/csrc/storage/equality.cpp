@@ -8,6 +8,12 @@ struct IndexedKey { static constexpr std::uint64_t indexed_fields = 2; };
 struct OtherKey { static constexpr std::uint64_t indexed_fields = 4; };
 static_assert(intention::StorageIndexedFields<IndexedKey, OtherKey, IndexedKey>::value == 6);
 static_assert(intention::StorageIndexedFields<int>::value == 0);
+struct WideFields {
+  static constexpr bool indexed(std::size_t field) { return field == 99 || field == 205; }
+};
+using WideSet = intention::StorageIndexedFieldSet<IndexedKey, WideFields>;
+static_assert(WideSet::contains<1>() && WideSet::contains<99>() && WideSet::contains<205>());
+static_assert(!WideSet::contains<64>() && !WideSet::contains<206>());
 static_assert(!std::is_copy_constructible_v<intention::StorageEqualityIndex<65>>);
 using Unindexed = intention::StorageModel<65, 16, 16, 1>;
 static_assert(sizeof(Unindexed) == sizeof(Unindexed::State));
