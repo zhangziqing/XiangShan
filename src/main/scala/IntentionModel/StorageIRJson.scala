@@ -53,18 +53,14 @@ object StorageIRJson {
   def encode(ir: StorageIR): String = write(ir, indent = 2)
   private[IntentionModel] def readId(json: String): StorageId = read[StorageId](ujson.read(json)("id"))
   def decode(json: String): StorageIR = {
-    val data = ujson.read(json)
-    require(data.obj.get("expressions").forall(_.arr.isEmpty),
-      "callback expression lowering is not implemented")
-    val ir = read[StorageIR](data)
+    val ir = read[StorageIR](json)
     validateDecoded(ir)
     ir
   }
 
   // Serialized descriptors bypass the typed capture API.
   private def validateDecoded(ir: StorageIR): Unit = {
-    require(ir.schemaVersion >= 1 && ir.schemaVersion <= StorageIR.CurrentVersion, "unsupported storage IR schema")
-    require(ir.schemaVersion >= 2 || ir.functions.isEmpty, "schema 1 cannot contain functions")
+    require(ir.schemaVersion == StorageIR.CurrentVersion, "unsupported storage IR schema")
     require(ir.id.value >= 0 && ir.entries > 0, "invalid storage identity or capacity")
     require(ir.entry == StorageLayout(ir.entry.shape), "inconsistent entry layout or packing")
     require(ir.clock.target.nonEmpty && ir.clock.tpe == UIntType(1), "invalid clock reference")
@@ -74,7 +70,6 @@ object StorageIRJson {
       require(value >= 0 && value <= StorageLayout.mask(StorageLayout.width(tpe)), "constant out of range")
     ir.initial match {
       case FieldInitialState(entries) =>
-        require(ir.schemaVersion >= 5, "field reset assignments require schema 5")
         require(entries.size == ir.entries, "initial state must describe every entry")
         val leaves = ir.entry.leaves.map(leaf => leaf.path -> leaf).toMap
         entries.foreach { fields =>
@@ -144,11 +139,11 @@ object StorageIRJson {
         case WriteFieldOp(_, _, g, i, p, v, _) => guard(g); index(i); require(operand(v) == field(Some(p)))
         case CamQueryOp(id, _, query, p, params, rs, _, enabled) =>
           enabled.foreach(guard)
-          require(enabled.isEmpty || (ir.schemaVersion >= 3 && (query == AnyMatch || query == HitVector)),
-            "explicit enable requires a mask or scalar query in schema 3")
+          require(enabled.isEmpty || query == AnyMatch || query == HitVector,
+            "explicit enable requires a mask or scalar query")
           require(function(p, params).output.shape == UIntType(1))
           query match {
-            case AnyMatch => require(ir.schemaVersion >= 3 && rs.size == 1); result(id, rs.head, UIntType(1))
+            case AnyMatch => require(rs.size == 1); result(id, rs.head, UIntType(1))
             case HitVector => require(rs.size == ir.entries); rs.foreach(result(id, _, UIntType(1)))
             case HitIndices =>
               require(rs.size == ir.entries)

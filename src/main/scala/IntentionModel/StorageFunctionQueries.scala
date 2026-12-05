@@ -3,7 +3,7 @@ package IntentionModel
 
 object StorageFunctionQueries {
   def name(storage: StorageId, op: OpId): String = s"intention_storage_query_${storage.value}_${op.value}"
-  def cpp(ir: StorageIR): String = ir.operations.collect {
+  private[IntentionModel] def cpp(ir: StorageIR): String = ir.operations.collect {
     case op: ForeachOp => emit(ir, op.id, op.transform, Vector.empty, op.results, None)
     case op: CamQueryOp => emit(ir, op.id, op.predicate, op.params, op.results, Some(op.query))
   }.mkString("\n")
@@ -18,12 +18,13 @@ object StorageFunctionQueries {
       (0 until packing.words).map(i => s", unsigned long long *word_$i").mkString
     val values = Map(
       "storage" -> s"storage_${ir.id.value}[epoch != 0]",
-      "callback" -> StorageFunctionCpp.name(function),
+      "callback" -> (StorageFunctionCpp.name(function) + "_columns{}"),
       "parameters" -> params.indices.map(i => s", parameter_$i").mkString,
       "width" -> widths.head.toString,
       "clear" -> (0 until packing.words).map(i => s"*word_$i = 0;").mkString("\n"),
       "cases" -> (0 until packing.words).map(i => s"case $i: *word_$i |= bits; break;").mkString("\n"),
-      "outputs" -> (0 until packing.words).map(i => s"*word_$i = mask[$i];").mkString("\n")
+      "outputs" -> (0 until packing.words).map(i =>
+        s"*word_$i = Model_${ir.id.value}::maskWord<$i>(mask);").mkString("\n")
     )
     val (template, bindings) = query match {
       case None => "foreach" -> values

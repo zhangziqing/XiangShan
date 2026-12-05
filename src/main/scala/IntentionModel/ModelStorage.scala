@@ -435,20 +435,20 @@ object StorageDPIEmitter {
   }
 
   def cpp(models: Vector[StorageIR]): String = {
-    val functions = functionDefinitions(models)
-    functions.foreach(StorageFunctionCpp.requireSignature)
-    cpp(models, functions.nonEmpty)
+    cpp(models, StorageFunctionArtifacts.compile(models))
   }
 
-  private def cpp(models: Vector[StorageIR], hasFunctions: Boolean): String = {
+  private[IntentionModel] def cpp(models: Vector[StorageIR], compiled: Vector[StorageCompiledFunction]): String = {
     require(models.map(_.id).distinct.size == models.size, "duplicate storage ID in executable")
     val ordered = models.sortBy(_.id.value)
-    val functionInclude = if (hasFunctions) "#include \"storage_functions.hpp\"" else ""
+    val functions = compiled.map(c => c.definition.id -> c).toMap
+    val functionInclude = if (compiled.nonEmpty) "#include \"storage_functions.hpp\"" else ""
     def u(bits: BigInt): String = s"UINT64_C(0x${bits.toString(16)})"
     val storageModels = ordered.map { ir =>
       require(ir.entry.totalWidth <= 64, "DPI entry width must be at most 64 bits")
       require(ir.reset.synchronous && ir.reset.activeHigh, "DPI requires clock-sampled active-high reset semantics")
-      s"""using Model_${ir.id.value} = intention::StorageModel<${ir.entries}, ${ir.entry.totalWidth}>;
+      val shape = (Vector(ir.entries) ++ ir.entry.leaves.map(_.width)).mkString(", ")
+      s"""using Model_${ir.id.value} = intention::StorageModel<$shape>;
          |static std::array<Model_${ir.id.value}, 2> storage_${ir.id.value};""".stripMargin
     }.mkString("\n")
     val readFunctions = ordered.filter(_.operations.exists(_.isInstanceOf[ReadOp])).map { ir =>
@@ -499,11 +499,12 @@ object StorageDPIEmitter {
         case op if writeIndices.contains(op.id.value) =>
           val (i, offset, width) = writeIndices(op.id.value)
           Some(s"next.write<$offset, $width>(guard_$i != 0, index_$i, value_$i);")
-        case op: UpdateOp => Some(s"next.update(current, function_guard_${op.id.value} != 0, ${StorageFunctionCpp.name(op.transform)});")
+        case op: UpdateOp => Some(s"next.update(current, function_guard_${op.id.value} != 0, ${StorageFunctionCpp.callable(functions(op.transform))});")
         case op: CamWriteOp =>
           val (_, offset, width) = op.fieldPath.map(StorageLayout.field(ir.entry, _)).getOrElse((ir.entry.shape, 0, ir.entry.totalWidth))
           val params = op.params.indices.map(i => s", function_parameter_${op.id.value}_$i").mkString
-          Some(s"next.camWrite<$offset, $width>(current, function_guard_${op.id.value} != 0, function_value_${op.id.value}, ${StorageFunctionCpp.name(op.predicate)}$params);")
+          val name = StorageFunctionCpp.callable(functions(op.predicate))
+          Some(s"next.camWrite<$offset, $width>(current, function_guard_${op.id.value} != 0, function_value_${op.id.value}, $name$params);")
         case _ => None
       }.mkString("\n")
       s"""extern "C" void ${cycleName(ir.id)}(svBit epoch$args) {
@@ -522,7 +523,7 @@ object StorageDPIEmitter {
        |$storageModels
        |$readFunctions
        |$readBatches
-       |${ordered.map(StorageFunctionQueries.cpp).mkString("\n")}
+       |${ordered.map(ir => StorageFunctionQueries.cpp(ir)).mkString("\n")}
        |$cycleFunctions
        |""".stripMargin
   }
@@ -535,9 +536,9 @@ object StorageDPIEmitter {
   }
 
   def emit(models: Vector[StorageIR], directory: Path): Unit = {
-    val functions = functionDefinitions(models)
-    val source = cpp(models, functions.nonEmpty)
-    StorageFunctionArtifacts.emit(functions, directory)
+    val compiled = StorageFunctionArtifacts.compile(models)
+    val source = cpp(models, compiled)
+    StorageFunctionArtifacts.emit(compiled, directory)
     Files.createDirectories(directory)
     val stale = Files.newDirectoryStream(directory, "storage-*.json")
     try {
@@ -573,9 +574,10 @@ object StorageDescriptorMain {
     val models = decoded.map(_._2).sortBy(_.id.value)
     val source = directory.resolve("storage_dpi.cpp")
     if (args(0) == "--check") {
-      require(new String(Files.readAllBytes(source), UTF_8) == StorageDPIEmitter.cpp(models),
+      val compiled = StorageFunctionArtifacts.compile(models)
+      require(new String(Files.readAllBytes(source), UTF_8) == StorageDPIEmitter.cpp(models, compiled),
         "generated Storage DPI C++ is stale")
-      StorageFunctionArtifacts.check(StorageDPIEmitter.functionDefinitions(models), directory)
+      StorageFunctionArtifacts.check(compiled, directory)
       println(s"Validated ${models.size} storage descriptors, generated DPI C++ and function artifacts")
     } else {
       StorageDPIEmitter.emit(models, directory)

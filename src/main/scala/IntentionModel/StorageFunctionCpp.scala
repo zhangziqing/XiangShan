@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 package IntentionModel
 
-/** Preserve the packed callback ABI around generated, stateless C++ functions. */
+/** Bind generated column and predicate callables to Storage function IDs. */
 object StorageFunctionCpp {
   def name(id: FunctionId): String = s"intention_function_${id.value}"
   private[IntentionModel] def fileName(id: FunctionId): String = s"function_${id.value}.hpp"
-  private def mask(width: Int): String =
-    s"UINT64_C(0x${((BigInt(1) << width) - 1).toString(16)})"
-
+  private[IntentionModel] def callable(f: StorageCompiledFunction): String =
+    name(f.definition.id) + "_columns{}"
   private[IntentionModel] def requireSignature(f: StorageFunctionDef): Unit = {
     require(f.id.value >= 0 && f.inputs.nonEmpty, "invalid function identity or signature")
     require(f.module.matches("[A-Za-z_][A-Za-z0-9_]*"), "function module must be a C++ identifier")
@@ -15,28 +14,22 @@ object StorageFunctionCpp {
       "function arguments and result must fit in 64 bits")
   }
 
-  private def function(f: StorageFunctionDef): String = {
-    val arguments = f.inputs.indices.map(i => s"std::uint64_t argument_$i").mkString(", ")
-    val inputs = f.inputs.zipWithIndex.map { case (layout, i) =>
-      s"argument_$i & ${mask(layout.totalWidth)}"
-    }.mkString(", ")
-    s"""static inline std::uint64_t ${name(f.id)}($arguments) {
-       |  return ${f.module}($inputs) & ${mask(f.output.totalWidth)};
-       |}""".stripMargin
-  }
-
-  private[IntentionModel] def header(functions: Vector[StorageFunctionDef]): String = {
+  private[IntentionModel] def header(functions: Vector[StorageFunctionDef],
+    predicates: Set[FunctionId] = Set.empty): String = {
     require(functions.map(_.id).distinct.size == functions.size, "duplicate function ID")
     require(functions.map(_.module).distinct.size == functions.size, "duplicate function module")
     functions.foreach(requireSignature)
     val ordered = functions.sortBy(_.id.value)
     val includes = ordered.map(f =>
       s"#include \"storage_functions/${fileName(f.id)}\"").mkString("\n")
+    val aliases = ordered.map { f =>
+      val generated = (if (predicates(f.id)) "predicate_" else "columns_") + f.module
+      s"using ${name(f.id)}_columns = $generated;"
+    }.mkString("\n")
     s"""// Generated pure combinational functions. Do not edit.
        |#pragma once
-       |#include <cstdint>
        |$includes
-       |${ordered.map(function).mkString("\n")}
+       |$aliases
        |""".stripMargin
   }
 }

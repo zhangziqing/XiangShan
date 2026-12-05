@@ -103,7 +103,7 @@ final case class StorageIR(
 )
 
 object StorageIR {
-  val CurrentVersion = 5
+  val CurrentVersion = 6
 }
 
 object StorageLayout {
@@ -242,7 +242,7 @@ final class StorageIRBuilder(
     val fid = session.allocateFunction()
     val module = chisel3.Module(new StorageFunctionModule(fid, makeInput, makeParams,
       callback, normalize, source, session))
-    module.arguments.foreach(_ := 0.U)
+    module.arguments.foreach(argument => argument := 0.U.asTypeOf(argument))
     functionIds += fid
     (fid, module.resultType)
   }
