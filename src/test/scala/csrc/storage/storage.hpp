@@ -44,9 +44,6 @@ public:
   using State = std::tuple<StorageColumn<Entries, FieldWidths>...>;
   using Mask = std::bitset<Entries>;
   static constexpr std::size_t MaskWords = (Entries + 63) / 64;
-  static constexpr std::uint64_t tailMask() {
-    return mask(Entries % 64 == 0 ? 64 : Entries % 64);
-  }
   template<std::size_t Field> static constexpr unsigned fieldOffset() {
     constexpr unsigned widths[]{FieldWidths...};
     static_assert(Field < sizeof...(FieldWidths), "invalid column");
@@ -90,9 +87,7 @@ private:
   }
   template<class Function, class... Parameters>
   std::uint64_t invoke(Function function, std::size_t index, Parameters... parameters) const {
-    if constexpr (std::is_invocable_v<Function, const StorageModel &, std::size_t, Parameters...>)
-      return function(*this, index, parameters...);
-    else return function(read(index), parameters...);
+    return function(*this, index, parameters...);
   }
   template<std::size_t Word, class Consumer>
   bool visitWord(const Mask &candidates, Consumer &consume) const {

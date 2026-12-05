@@ -8,8 +8,7 @@ import scala.util.control.NonFatal
 
 /** Replay captured circuits through the pinned CIRCT C++ compiler. */
 object StorageFunctionArtifacts {
-  private val generated = """function-([0-9]+)\.(json|chirrtl\.fir|lowered\.fir)""".r
-  private val legacy = Vector("bits.hpp", "storage_functions.sv", "storage_functions.inc")
+  private val generated = """function-([0-9]+)\.chirrtl\.fir""".r
 
   private def remove(path: Path): Unit = if (Files.exists(path)) {
     val files = Files.walk(path)
@@ -51,12 +50,11 @@ object StorageFunctionArtifacts {
     val keep = functions.map(_.id.value.toString).toSet
     val stream = Files.newDirectoryStream(directory, "function-*")
     try stream.iterator().asScala.foreach { path => path.getFileName.toString match {
-      case generated(id, suffix) if !keep(id) || suffix != "chirrtl.fir" => Files.delete(path)
+      case generated(id) if !keep(id) => Files.delete(path)
       case _ => ()
     }} finally stream.close()
     val output = directory.resolve("storage_functions")
     remove(output)
-    legacy.foreach(name => Files.deleteIfExists(directory.resolve(name)))
     if (functions.isEmpty) Files.deleteIfExists(directory.resolve("storage_functions.hpp"))
     expected.foreach { case (name, value) =>
       val file = directory.resolve(name)
@@ -73,12 +71,12 @@ object StorageFunctionArtifacts {
       require(Files.isRegularFile(file) && new String(Files.readAllBytes(file), UTF_8) == value,
         s"generated Storage function artifact is stale: $name")
     }
-    val absent = legacy ++ (if (functions.isEmpty) Vector("storage_functions.hpp") else Vector.empty)
-    absent.foreach(name => require(!Files.exists(directory.resolve(name)), s"obsolete Storage artifact: $name"))
+    if (functions.isEmpty) require(!Files.exists(directory.resolve("storage_functions.hpp")),
+      "unexpected Storage function header")
     val names = expected.map(_._1).toSet
     val stream = Files.newDirectoryStream(directory, "function-*")
     try stream.iterator().asScala.foreach { file => file.getFileName.toString match {
-      case name @ generated(_, _) => require(names(name), s"obsolete Storage function artifact: $name")
+      case name @ generated(_) => require(names(name), s"unexpected Storage function artifact: $name")
       case _ => ()
     }} finally stream.close()
     val output = directory.resolve("storage_functions")

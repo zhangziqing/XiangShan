@@ -103,7 +103,7 @@ final case class StorageIR(
 )
 
 object StorageIR {
-  val CurrentVersion = 5
+  val CurrentVersion = 6
 }
 
 object StorageLayout {

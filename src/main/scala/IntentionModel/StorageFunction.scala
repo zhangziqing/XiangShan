@@ -19,8 +19,7 @@ final case class StorageFunctionDef(
   output: EntryLayout,
   inputClasses: Vector[String],
   outputClass: String,
-  chirrtl: String,
-  systemVerilog: String = ""
+  chirrtl: String
 )
 
 private[IntentionModel] final case class StorageFunctionCaptureAnnotation(

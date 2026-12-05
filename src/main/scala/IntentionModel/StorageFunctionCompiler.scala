@@ -20,15 +20,6 @@ private[IntentionModel] object StorageFunctionCompiler {
     path
   }
 
-  def fromChirrtl(source: String): String = {
-    val result = os.proc(binary, "-format=fir", "--emit-cpp", "--disable-all-randomization")
-      .call(stdin = source, check = false)
-    require(result.exitCode == 0,
-      s"Storage C++ compilation failed. Set INTENTION_FUNCTION_FIRTOOL to the patched " +
-        s"firtool-1.62.1 binary with --emit-cpp support.\n${result.err.text()}")
-    result.out.text()
-  }
-
   /** Compile the contract once. Filtering and scan fallback stay in generated C++. */
   def compile(f: StorageFunctionDef, predicate: Boolean): StorageCompiledFunction = {
     if (predicate) require(f.output.shape == UIntType(1), "CAM predicate must return one bit")
