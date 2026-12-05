@@ -10,8 +10,8 @@ object StorageFunctionCpp {
   private[IntentionModel] def requireSignature(f: StorageFunctionDef): Unit = {
     require(f.id.value >= 0 && f.inputs.nonEmpty, "invalid function identity or signature")
     require(f.module.matches("[A-Za-z_][A-Za-z0-9_]*"), "function module must be a C++ identifier")
-    require((f.inputs :+ f.output).forall(l => l.totalWidth > 0 && l.totalWidth <= 64),
-      "function arguments and result must fit in 64 bits")
+    require((f.inputs :+ f.output).forall(l => l.totalWidth > 0),
+      "function arguments and result must have positive known widths")
   }
 
   private[IntentionModel] def header(functions: Vector[StorageFunctionDef],

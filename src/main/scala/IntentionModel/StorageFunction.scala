@@ -42,7 +42,7 @@ private[IntentionModel] class StorageFunctionModule[T <: Data, R <: Data](
   private val parameters = makeParams.map(_())
   private val prototypes = prototype +: parameters
   private val layouts = prototypes.map(StorageLayout.fromData)
-  require(layouts.forall(_.totalWidth <= 64), "function inputs must fit in 64 bits")
+  require(layouts.forall(_.totalWidth > 0), "function inputs must have positive known widths")
   private val input = IO(Input(prototype)).suggestName("argument_0")
   val arguments: Vector[Data] = Vector(input) ++ layouts.tail.zipWithIndex.map { case (layout, i) =>
     IO(Input(UInt(layout.totalWidth.W))).suggestName(s"argument_${i + 1}")
@@ -57,7 +57,7 @@ private[IntentionModel] class StorageFunctionModule[T <: Data, R <: Data](
   require(normalized.isWidthKnown, "function result must have explicit, known widths")
   val resultType: R = chiselTypeOf(normalized)
   private val resultLayout = StorageLayout.fromData(resultType)
-  require(resultLayout.totalWidth <= 64, "function output must fit in 64 bits")
+  require(resultLayout.totalWidth > 0, "function output must have a positive known width")
   val result = IO(Output(UInt(resultLayout.totalWidth.W)))
   result := normalized.asUInt
   annotate(new ChiselAnnotation {

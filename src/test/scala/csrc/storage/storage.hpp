@@ -250,7 +250,7 @@ private:
     if constexpr (Width <= 64) return ((field<Field>(index) << fieldOffset<Field>()) | ...);
     else {
       Value result;
-      ((result = result | Value{field<Field>(index)}.shift_left(Bits<64, false>{fieldOffset<Field>()})), ...);
+      ((result = result | Value{field<Field>(index)}.shift_left(Bits<Width, false>{fieldOffset<Field>()})), ...);
       return result;
     }
   }
@@ -263,10 +263,10 @@ private:
     constexpr unsigned high = Offset + FieldWidth < end ? Offset + FieldWidth : end;
     if constexpr (low < high && (FieldWidth > 64 || widths[Field] > 64)) {
       using FieldValue = Bits<widths[Field], false>;
-      const auto selected = FieldValue{~Bits<high - low, false>{0}}.shift_left(Bits<64, false>{low - begin});
+      const auto selected = FieldValue{~Bits<high - low, false>{0}}.shift_left(Bits<Width, false>{low - begin});
       const auto bits = Bits<FieldWidth, false>{value}.template slice<high - Offset - 1, low - Offset>();
       const FieldValue before{field<Field>(index)};
-      const FieldValue after = (before & ~selected) | FieldValue{bits}.shift_left(Bits<64, false>{low - begin});
+      const FieldValue after = (before & ~selected) | FieldValue{bits}.shift_left(Bits<Width, false>{low - begin});
       if constexpr (indexed<Field>()) {
         if (static_cast<bool>(before != after)) {
           auto &indices = static_cast<Indices &>(*this);
@@ -468,9 +468,11 @@ public:
   void write(bool enabled, std::uint64_t index, Input value) {
     static_assert(FieldWidth > 0 && Offset + FieldWidth <= Width, "invalid storage field");
     if (!enabled || index >= Entries) return;
-    if constexpr (FieldWidth <= 64 && !std::is_integral_v<Input>)
-      scatter<Offset, FieldWidth>(static_cast<std::size_t>(index), Bits<FieldWidth, false>{value}.to_uint64(), Fields{});
-    else scatter<Offset, FieldWidth>(static_cast<std::size_t>(index), value, Fields{});
+    if constexpr (FieldWidth <= 64) {
+      if constexpr (std::is_integral_v<Input>)
+        scatter<Offset, FieldWidth>(static_cast<std::size_t>(index), static_cast<std::uint64_t>(value), Fields{});
+      else scatter<Offset, FieldWidth>(static_cast<std::size_t>(index), Bits<FieldWidth, false>{value}.to_uint64(), Fields{});
+    } else scatter<Offset, FieldWidth>(static_cast<std::size_t>(index), value, Fields{});
   }
 };
 

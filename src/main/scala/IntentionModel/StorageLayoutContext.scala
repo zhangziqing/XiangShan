@@ -56,8 +56,14 @@ private[IntentionModel] object StorageLayoutContext {
       }
       case UnspecifiedInitialState => Vector.empty
     }
-    val functions = ir.functions.sortBy(_.id.value).map(_.chirrtl.linesIterator
-      .dropWhile(line => !line.trim.startsWith("module ")).mkString("\n"))
+    val predicates = ir.operations.collect {
+      case op: CamQueryOp => op.predicate
+      case op: CamWriteOp => op.predicate
+    }.toSet
+    val functions = ir.functions.sortBy(_.id.value).map { f =>
+      val body = f.chirrtl.linesIterator.dropWhile(line => !line.trim.startsWith("module ")).mkString("\n")
+      if (predicates(f.id)) body.replace(s"module ${f.module} :", s"module StoragePredicate_${f.id.value} :") else body
+    }
     s"""FIRRTL version 3.3.0
        |circuit ${name(ir.id)} :
        |  module ${name(ir.id)} :

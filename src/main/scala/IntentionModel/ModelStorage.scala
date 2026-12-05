@@ -37,7 +37,6 @@ class ModelStorage[T <: Data](
   private val reset = Module.reset
   require(entries > 0, "Storage capacity must be positive")
   private val layout = StorageLayout.fromData(gen)
-  require(layout.totalWidth <= 64, "ModelStorage supports entries of at most 64 bits")
   private val initial: InitialState = initContents match {
     case None => UnspecifiedInitialState
     case Some(values) =>
@@ -276,14 +275,14 @@ object StorageReadBridgeMode {
 /** One pure current-state query per source read, independent of entry count. */
 class StorageReadBridge(width: Int, storageId: StorageId, opId: OpId)
   extends BlackBox with HasBlackBoxInline {
-  require(width > 0 && width <= 64, "DPI read width must be in 1..64")
+  require(width > 0, "DPI read width must be positive")
   override def desiredName: String = s"StorageReadBridge_${storageId.value}_${opId.value}"
   val io = IO(new Bundle {
     val epoch = Input(Bool())
     val index = Input(UInt(64.W))
     val value = Output(UInt(width.W))
   })
-  setInline(s"$desiredName.sv",
+  if (width <= 64) setInline(s"$desiredName.sv",
     s"""module $desiredName(
        |  input epoch, input [63:0] index,
        |  output logic [${width - 1}:0] value
@@ -295,6 +294,20 @@ class StorageReadBridge(width: Int, storageId: StorageId, opId: OpId)
        |  end
        |endmodule
        |""".stripMargin)
+  else {
+    val words = (0 until StorageWordPacking.words(width)).map(i => s"bits_$i")
+    val outputs = words.map(n => s", output longint unsigned $n").mkString
+    val locals = words.map(n => s"longint unsigned $n;").mkString("\n")
+    setInline(s"$desiredName.sv", s"""module $desiredName(input epoch, input [63:0] index, output logic [${width - 1}:0] value);
+      |  import "DPI-C" function void ${StorageDPIEmitter.readName(storageId)}(input longint unsigned index, input bit epoch$outputs);
+      |  $locals
+      |  always_comb begin
+      |    ${StorageDPIEmitter.readName(storageId)}(index, epoch, ${words.mkString(", ")});
+      |    value = {${words.reverse.mkString(", ")}};
+      |  end
+      |endmodule
+      |""".stripMargin)
+  }
 }
 
 private[IntentionModel] class StorageReadBatchIO(width: Int, count: Int) extends Record {
@@ -309,17 +322,19 @@ private[IntentionModel] class StorageReadBatchIO(width: Int, count: Int) extends
 /** All read sites share one query boundary. Any address change refreshes every port. */
 private[IntentionModel] class StorageReadBatchBridge(width: Int, storageId: StorageId, count: Int)
   extends BlackBox with HasBlackBoxInline {
-  require(width > 0 && width <= 64, "DPI read width must be in 1..64")
+  require(width > 0, "DPI read width must be positive")
   require(count > 0, "A batch read bridge requires at least one read")
   override def desiredName: String = s"StorageReadBatchBridge_${storageId.value}"
   val io = IO(new StorageReadBatchIO(width, count))
   private val ports = (0 until count).map(i =>
     s", input [63:0] index_$i, output logic [${width - 1}:0] value_$i").mkString
+  private def bits(i: Int): Vector[String] = if (width <= 64) Vector(s"bits_$i")
+    else Vector.tabulate(StorageWordPacking.words(width))(j => s"bits_${i}_word_$j")
   private val args = (0 until count).map(i =>
-    s", input longint unsigned index_$i, output longint unsigned bits_$i").mkString
-  private val words = (0 until count).map(i => s"longint unsigned bits_$i;").mkString("\n")
-  private val inputs = (0 until count).map(i => s", index_$i, bits_$i").mkString
-  private val outputs = (0 until count).map(i => s"value_$i = bits_$i[${width - 1}:0];").mkString("\n")
+    s", input longint unsigned index_$i" + bits(i).map(n => s", output longint unsigned $n").mkString).mkString
+  private val words = (0 until count).flatMap(bits).map(n => s"longint unsigned $n;").mkString("\n")
+  private val inputs = (0 until count).map(i => s", index_$i, ${bits(i).mkString(", ")}").mkString
+  private val outputs = (0 until count).map(i => s"value_$i = {${bits(i).reverse.mkString(", ")}};").mkString("\n")
   setInline(s"$desiredName.sv",
     s"""module $desiredName(input epoch$ports);
        |  import "DPI-C" function void ${StorageDPIEmitter.readBatchName(storageId)}(input bit epoch$args);
@@ -360,13 +375,8 @@ class StorageCycleBridge(
   override def desiredName: String = s"StorageCycleBridge_${storageId.value}"
   val io = IO(new StorageCycleIO(widths, extras))
   private val arguments = StorageDPIEmitter.cycleArguments(widths, extras)
-  private val args = arguments.map { case (name, width) =>
-    val tpe = if (width == 1) "bit" else "longint unsigned"
-    s", input $tpe $name"
-  }.mkString
-  private val inputs = arguments.map { case (name, width) =>
-    if (width == 1) s", $name" else s", 64'($name)"
-  }.mkString
+  private val args = StorageWordPacking.svArguments(arguments)
+  private val inputs = StorageWordPacking.svValues(arguments)
   private val active = {
     val events = (if (initialized) Seq("reset") else Seq.empty) ++ widths.indices.map(i => s"guard_$i") ++ extraGuards
     if (events.isEmpty) "1'b0" else events.mkString(" || ")
@@ -407,8 +417,8 @@ object StorageDPIEmitter {
       Vector(s"guard_$i" -> 1, s"index_$i" -> index, s"value_$i" -> value)
     } ++ extras
     require(arguments.map(_._1).distinct.size == arguments.size, "duplicate cycle argument")
-    require(arguments.forall { case (_, width) => width > 0 && width <= 64 },
-      "cycle operand width must be in 1..64")
+    require(arguments.forall { case (_, width) => width > 0 },
+      "cycle operand width must be positive")
     arguments
   }
 
@@ -443,36 +453,45 @@ object StorageDPIEmitter {
     val ordered = models.sortBy(_.id.value)
     val functions = compiled.functions.map(c => c.definition.id -> c).toMap
     val functionInclude = if (compiled.functions.nonEmpty) "#include \"storage_functions.hpp\"" else ""
-    def u(bits: BigInt): String = s"UINT64_C(0x${bits.toString(16)})"
+    val layoutIncludes = ordered.map(ir => s"#include \"${StorageLayoutContext.header(ir.id)}\"").mkString("\n")
     val storageModels = ordered.map { ir =>
-      require(ir.entry.totalWidth <= 64, "DPI entry width must be at most 64 bits")
       require(ir.reset.synchronous && ir.reset.activeHigh, "DPI requires clock-sampled active-high reset semantics")
-      val shape = (Vector(ir.entries) ++ ir.entry.leaves.map(_.width)).mkString(", ")
       val predicates = ir.operations.collect {
         case op: CamQueryOp => op.predicate
         case op: CamWriteOp => op.predicate
       }.distinct.map(id => s"${StorageFunctionCpp.name(id)}_columns")
-      val model = if (predicates.isEmpty) s"intention::StorageModel<$shape>" else {
-        val fields = s"intention::StorageIndexedFields<${predicates.mkString(", ")}>::value"
-        val widths = ir.entry.leaves.map(_.width).mkString(", ")
-        s"intention::StorageModelWithIndices<${ir.entries}, $fields, $widths>"
-      }
+      val fields = s"intention::StorageIndexedFieldSet<${predicates.mkString(", ")}>"
+      val model = s"intention::StorageModelWithLayout<${ir.entries}, layout_${StorageLayoutContext.name(ir.id)}, $fields>"
       s"""using Model_${ir.id.value} = $model;
          |static std::array<Model_${ir.id.value}, 2> storage_${ir.id.value};""".stripMargin
     }.mkString("\n")
     val readFunctions = ordered.filter(_.operations.exists(_.isInstanceOf[ReadOp])).map { ir =>
-      s"""extern "C" unsigned long long ${readName(ir.id)}(unsigned long long index, svBit epoch) {
+      if (ir.entry.totalWidth <= 64) s"""extern "C" unsigned long long ${readName(ir.id)}(unsigned long long index, svBit epoch) {
          |  return storage_${ir.id.value}[epoch != 0].read(index);
          |}""".stripMargin
+      else {
+        val args = (0 until StorageWordPacking.words(ir.entry.totalWidth)).map(i => s", unsigned long long *word_$i").mkString
+        val outputs = (0 until StorageWordPacking.words(ir.entry.totalWidth)).map(i => s"*word_$i = value.word($i);").mkString("\n")
+        s"""extern "C" void ${readName(ir.id)}(unsigned long long index, svBit epoch$args) {
+           |  const auto value = storage_${ir.id.value}[epoch != 0].read(index);
+           |  $outputs
+           |}""".stripMargin
+      }
     }.mkString("\n")
     val readBatches = ordered.flatMap { ir =>
       val reads = ir.operations.collect { case r: ReadOp => r }
       if (reads.isEmpty) None else {
         val types = ir.values.map(v => v.id -> v.tpe).toMap
         reads.foreach(r => require(StorageLayout.width(types(r.index.value)) <= 64, "index exceeds 64 bits"))
-        val args = reads.indices.map(i =>
-          s", unsigned long long index_$i, unsigned long long *value_$i").mkString
-        val outputs = reads.indices.map(i => s"*value_$i = storage_${ir.id.value}[epoch != 0].read(index_$i);").mkString("\n")
+        def names(i: Int): Vector[String] = if (ir.entry.totalWidth <= 64) Vector(s"value_$i")
+          else Vector.tabulate(StorageWordPacking.words(ir.entry.totalWidth))(j => s"value_${i}_word_$j")
+        val args = reads.indices.map(i => s", unsigned long long index_$i" +
+          names(i).map(n => s", unsigned long long *$n").mkString).mkString
+        val outputs = reads.indices.map { i =>
+          if (ir.entry.totalWidth <= 64) s"*value_$i = storage_${ir.id.value}[epoch != 0].read(index_$i);"
+          else s"const auto value_$i = storage_${ir.id.value}[epoch != 0].read(index_$i);\n" +
+            names(i).zipWithIndex.map { case (n, j) => s"*$n = value_$i.word($j);" }.mkString("\n")
+        }.mkString("\n")
         Some(s"""extern "C" void ${readBatchName(ir.id)}(svBit epoch$args) {
                 |  $outputs
                 |}""".stripMargin)
@@ -487,16 +506,15 @@ object StorageDPIEmitter {
         case WriteFieldOp(_, _, _, index, _, value, _) => width(index.value) -> width(value.value)
       }
       val extras = callbackOperands(ir.operations).map { case (name, value) => name -> width(value) }
-      val args = cycleArguments(writeWidths, extras).map { case (name, width) =>
-        val tpe = if (width == 1) "svBit" else "unsigned long long"
-        s", $tpe $name"
-      }.mkString
+      val arguments = cycleArguments(writeWidths, extras)
+      val args = StorageWordPacking.cppArguments(arguments)
+      val aliases = StorageWordPacking.aliases(arguments)
       // Reset overrides ordered writes only for the explicitly initialized fields.
       val resetWrites = ir.initial match {
         case FieldInitialState(entries) => entries.zipWithIndex.flatMap { case (fields, index) =>
           fields.map { field =>
             val (_, offset, width) = StorageLayout.field(ir.entry, field.path)
-            s"next.write<$offset, $width>(true, $index, ${u(field.value)});"
+            s"next.write<$offset, $width>(true, $index, ${StorageWordPacking.constant(field.value, width)});"
           }
         }
         case UnspecifiedInitialState => Vector.empty
@@ -517,6 +535,7 @@ object StorageDPIEmitter {
         case _ => None
       }.mkString("\n")
       s"""extern "C" void ${cycleName(ir.id)}(svBit epoch$args) {
+         |  $aliases
          |  auto &next = storage_${ir.id.value}[epoch == 0];
          |  const auto &current = storage_${ir.id.value}[epoch != 0];
          |  next = current;
@@ -528,6 +547,7 @@ object StorageDPIEmitter {
        |// Reset levels are sampled on each storage clock's rising edge.
        |#include "storage.hpp"
        |#include "svdpi.h"
+       |$layoutIncludes
        |$functionInclude
        |$storageModels
        |$readFunctions

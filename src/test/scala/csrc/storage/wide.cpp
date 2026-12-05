@@ -39,4 +39,9 @@ int main() {
   }
  }
  assert(!static_cast<bool>(state.read(72)));
+ intention::StorageModel<4,32,32> narrow;
+ narrow.template write<0,64>(true,0,-1);
+ assert(narrow.read(0)==~std::uint64_t{0});
+ narrow.template write<0,64>(true,0,intention::Bits<64>{17});
+ assert(narrow.read(0)==17);
 }

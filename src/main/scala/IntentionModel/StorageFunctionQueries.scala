@@ -14,10 +14,12 @@ object StorageFunctionQueries {
     val types = ir.values.map(v => v.id -> v.tpe).toMap
     val widths = results.map(r => StorageLayout.width(types(r)))
     val packing = StorageQueryPacking(widths)
-    val arguments = params.indices.map(i => s", unsigned long long parameter_$i").mkString +
+    val parameterWidths = params.zipWithIndex.map { case (p, i) => s"parameter_$i" -> StorageLayout.width(types(p.value)) }
+    val arguments = StorageWordPacking.cppArguments(parameterWidths) +
       (0 until packing.words).map(i => s", unsigned long long *word_$i").mkString
     val values = Map(
       "storage" -> s"storage_${ir.id.value}[epoch != 0]",
+      "aliases" -> StorageWordPacking.aliases(parameterWidths),
       "callback" -> (StorageFunctionCpp.name(function) + "_columns{}"),
       "parameters" -> params.indices.map(i => s", parameter_$i").mkString,
       "width" -> widths.head.toString,
@@ -35,7 +37,7 @@ object StorageFunctionQueries {
     }
     StorageFunctionQueryTemplates.render("function", Map(
       "name" -> name(ir.id, op), "arguments" -> arguments,
-      "body" -> StorageFunctionQueryTemplates.render(template, bindings)
+      "body" -> (values("aliases") + "\n" + StorageFunctionQueryTemplates.render(template, bindings))
     ))
   }
 }
@@ -53,6 +55,11 @@ private object StorageFunctionQueryTemplates {
     |    }
     |    shift += width;
     |  };
+    |  [[maybe_unused]] const auto appendValue = [&](const auto &value, unsigned width) {
+    |    if constexpr (std::is_integral_v<std::decay_t<decltype(value)>>) append(value, width);
+    |    else for (unsigned i = 0; i < (width + 63) / 64; ++i)
+    |      append(value.word(i), width - i * 64 < 64 ? width - i * 64 : 64);
+    |  };
     |  ${consume}""".stripMargin
 
   private def packed(consume: String): String = packing.replace("${consume}", consume)
@@ -62,7 +69,7 @@ private object StorageFunctionQueryTemplates {
       |  ${body}
       |}""".stripMargin,
     "foreach" -> packed("""${storage}.foreachInto(${callback},
-      |  [&](std::size_t, std::uint64_t value) { append(value, ${width}); }${parameters});""".stripMargin),
+      |  [&](std::size_t, const auto &value) { appendValue(value, ${width}); }${parameters});""".stripMargin),
     "camAny" -> packed("append(${storage}.camAny(${callback}${parameters}), 1);"),
     "camHitVector" -> """const auto mask = ${storage}.camHitMask(${callback}${parameters});
       |  ${outputs}
@@ -70,8 +77,8 @@ private object StorageFunctionQueryTemplates {
     "camHitIndices" -> packed("""${storage}.camHitIdxInto(${callback},
       |  [&](std::size_t, std::uint64_t value) { append(value, ${width}); }${parameters});""".stripMargin),
     "camRead" -> packed("""*overflow = ${storage}.camReadInto<${maxHits}>(${callback},
-      |  [&](std::size_t, std::uint64_t value, bool hit) {
-      |    append(value, ${width}); append(hit, 1);
+      |  [&](std::size_t, const auto &value, bool hit) {
+      |    appendValue(value, ${width}); append(hit, 1);
       |  }${parameters});""".stripMargin)
   )
 
