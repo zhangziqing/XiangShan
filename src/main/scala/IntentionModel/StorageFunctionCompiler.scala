@@ -6,6 +6,10 @@ import firrtl.{ir => F}
 private[IntentionModel] final case class StorageCompiledFunction(
   definition: StorageFunctionDef, source: String, predicate: Boolean
 )
+private[IntentionModel] final case class StorageCompiledLayout(id: StorageId, context: String, source: String)
+private[IntentionModel] final case class StorageCompiledArtifacts(
+  functions: Vector[StorageCompiledFunction], layouts: Vector[StorageCompiledLayout]
+)
 
 /** Validate captured functions, then compile them with the pinned CIRCT C++ backend. */
 private[IntentionModel] object StorageFunctionCompiler {
@@ -21,6 +25,14 @@ private[IntentionModel] object StorageFunctionCompiler {
   }
 
   /** Compile the contract once. Filtering and scan fallback stay in generated C++. */
+  def layout(ir: StorageIR): StorageCompiledLayout = {
+    val context = StorageLayoutContext(ir)
+    val result = os.proc(binary, "-format=fir", "--emit-cpp", "--cpp-storage-layout")
+      .call(stdin = context, check = false)
+    require(result.exitCode == 0, s"Storage layout compilation failed:\n${result.err.text()}")
+    StorageCompiledLayout(ir.id, context, result.out.text())
+  }
+
   def compile(f: StorageFunctionDef, predicate: Boolean): StorageCompiledFunction = {
     if (predicate) require(f.output.shape == UIntType(1), "CAM predicate must return one bit")
     val options = if (!predicate) Vector.empty else Vector("--cpp-predicate") ++
