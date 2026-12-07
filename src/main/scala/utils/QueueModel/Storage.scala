@@ -41,17 +41,17 @@ abstract class Storage[T <: Data](val entries: Int) {
     content: D
   ): Unit
 
-  final def update(f: T => T): Unit = macro xiangshan.macros.StorageMacros.update[T]
+  final def update(f: T => T): Unit = macro xiangshan.macros.IntentionMacros.update[T]
 
   /** Backend dispatch keeps the original RTL callback and lazily closes model functions. */
-  def updateCaptured(f: T => T, captured: => StorageFunctionCapture[T, T]): Unit
+  def updateCaptured(f: T => T, captured: => IntentionFunctionCapture[T, T]): Unit
 
   /** Maps each read-only current entry to one result in physical index order.
     * The result has `entries` elements; pending writes are not forwarded.
     */
-  final def foreach[A <: Data](f: T => A): Seq[A] = macro xiangshan.macros.StorageMacros.foreach[T, A]
+  final def foreach[A <: Data](f: T => A): Seq[A] = macro xiangshan.macros.IntentionMacros.foreach[T, A]
 
-  def foreachCaptured[A <: Data](f: T => A, captured: => StorageFunctionCapture[T, A]): Seq[A]
+  def foreachCaptured[A <: Data](f: T => A, captured: => IntentionFunctionCapture[T, A]): Seq[A]
 }
 
 /** Module-body completion callbacks for intention capture, preserving reset inference. */
@@ -183,9 +183,9 @@ class RegStorage[T <: Data](
       when(f(contents(slot).readOnly, param)) { field.select(contents(slot)) := content }
     }
 
-  override final def updateCaptured(f: T => T, captured: => StorageFunctionCapture[T, T]): Unit =
+  override final def updateCaptured(f: T => T, captured: => IntentionFunctionCapture[T, T]): Unit =
     contents.foreach(entry => entry := f(entry.readOnly))
 
-  override final def foreachCaptured[A <: Data](f: T => A, captured: => StorageFunctionCapture[T, A]): Seq[A] =
+  override final def foreachCaptured[A <: Data](f: T => A, captured: => IntentionFunctionCapture[T, A]): Seq[A] =
     contents.toSeq.map(entry => f(entry.readOnly))
 }

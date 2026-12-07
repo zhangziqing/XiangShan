@@ -3,7 +3,7 @@ package IntentionModel
 
 import firrtl.{ir => F}
 
-private[IntentionModel] final case class StorageCompiledArtifacts(
+private[IntentionModel] final case class IntentionCompiledArtifacts(
   files: Vector[(String, String)]
 )
 
@@ -12,7 +12,7 @@ private[IntentionModel] final case class StorageBridgeABI(
 )
 
 /** Capture validation and requests to the pinned CIRCT Storage compiler. */
-private[IntentionModel] object StorageFunctionCompiler {
+private[IntentionModel] object IntentionFunctionCompiler {
   private lazy val binary: String = {
     val path = sys.env.getOrElse("INTENTION_FUNCTION_FIRTOOL", firtoolresolver.Resolve(
       chisel3.BuildInfo.firtoolVersion.get, true)

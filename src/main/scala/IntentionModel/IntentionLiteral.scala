@@ -8,7 +8,7 @@ import IntentionModel._
   * Chisel 6.7 bindings distinguish omitted aggregate members from hardware;
   * entry packing belongs to the executable backend, not this adapter.
   */
-object StorageLiteral {
+object IntentionLiteral {
   def initial(values: Seq[Data], layout: EntryLayout): InitialState = {
     val fields = values.map { value =>
       require(value.topBindingOpt.exists(_.isInstanceOf[LitBinding]),
@@ -20,7 +20,7 @@ object StorageLiteral {
           case _ => throw new IllegalArgumentException("initializer shape differs from storage entry")
         }
         member.litOption.map(literal =>
-          FieldInitialValue(leaf.path, literal & StorageLayout.mask(leaf.width)))
+          FieldInitialValue(leaf.path, literal & IntentionLayout.mask(leaf.width)))
       }
     }.toVector
     FieldInitialState(fields)

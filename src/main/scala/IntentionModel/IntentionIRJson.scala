@@ -4,7 +4,7 @@ package IntentionModel
 import upickle.default.{ReadWriter, macroRW, read, write}
 
 /** Versioned JSON; BigInt fields use decimal strings, without Double rounding. */
-object StorageIRJson {
+object IntentionIRJson {
   implicit val bigIntRW: ReadWriter[BigInt] = upickle.default.readwriter[String].bimap(_.toString, BigInt(_))
   implicit val storageIdRW: ReadWriter[IntentionId] = macroRW
   implicit val opIdRW: ReadWriter[OpId] = macroRW
@@ -47,7 +47,7 @@ object StorageIRJson {
   implicit val foreachRW: ReadWriter[ForeachOp] = macroRW
   implicit val opRW: ReadWriter[IntentionOperation] =
     ReadWriter.merge(readRW, writeRW, writeFieldRW, camQueryRW, camWriteRW, updateRW, foreachRW)
-  implicit val functionDefRW: ReadWriter[StorageFunctionDef] = macroRW
+  implicit val functionDefRW: ReadWriter[IntentionFunction] = macroRW
   implicit val irRW: ReadWriter[IntentionIR] = macroRW
 
   def encode(ir: IntentionIR): String = write(ir, indent = 2)
@@ -62,12 +62,12 @@ object StorageIRJson {
   private def validateDecoded(ir: IntentionIR): Unit = {
     require(ir.schemaVersion == IntentionIR.CurrentVersion, "unsupported storage IR schema")
     require(ir.id.value >= 0 && ir.entries > 0, "invalid storage identity or capacity")
-    require(ir.entry == StorageLayout(ir.entry.`type`), "inconsistent entry layout or packing")
+    require(ir.entry == IntentionLayout(ir.entry.`type`), "inconsistent entry layout or packing")
     require(ir.clock.target.nonEmpty && ir.clock.tpe == UIntType(1), "invalid clock reference")
     require(ir.reset.signal.target.nonEmpty && ir.reset.signal.tpe == UIntType(1), "invalid reset reference")
     require(ir.instancePath.forall(_.nonEmpty), "empty instance path")
     def bits(value: BigInt, tpe: IntentionType): Unit =
-      require(value >= 0 && value <= StorageLayout.mask(StorageLayout.width(tpe)), "constant out of range")
+      require(value >= 0 && value <= IntentionLayout.mask(IntentionLayout.width(tpe)), "constant out of range")
     ir.initial match {
       case FieldInitialState(entries) =>
         require(entries.size == ir.entries, "initial state must describe every entry")
@@ -90,9 +90,9 @@ object StorageIRJson {
     def operand(op: Operand): IntentionType = tpe(op.value)
     def signal(ref: SignalRef, expected: IntentionType): Unit =
       require(ref.target.nonEmpty && (ref.tpe == expected ||
-        ref.tpe == UIntType(StorageLayout.width(expected))), "invalid signal binding")
+        ref.tpe == UIntType(IntentionLayout.width(expected))), "invalid signal binding")
     ir.values.foreach { v =>
-      StorageLayout.width(v.tpe)
+      IntentionLayout.width(v.tpe)
       v.binding match {
         case ConstantValue(b) => bits(b, v.tpe)
         case SignalValue(s) => signal(s, v.tpe)
@@ -101,15 +101,15 @@ object StorageIRJson {
     }
     require(ir.functions.map(_.id).distinct.size == ir.functions.size, "duplicate function ID")
     ir.functions.foreach { f =>
-      require(f.id.value >= 0 && f.module.nonEmpty && f.chirrtl.nonEmpty,
+      require(f.id.value >= 0 && f.module.nonEmpty && f.body.nonEmpty,
         "invalid function identity or body")
       require(f.inputs.nonEmpty && f.inputClasses.size == f.inputs.size && f.inputClasses.forall(_.nonEmpty) && f.outputClass.nonEmpty,
         "invalid function capture metadata")
       require(f.source.file.nonEmpty && f.source.line > 0 && f.source.column.forall(_ > 0), "invalid function source")
-      (f.inputs :+ f.output).foreach(l => require(l == StorageLayout(l.`type`), "invalid function layout"))
+      (f.inputs :+ f.output).foreach(l => require(l == IntentionLayout(l.`type`), "invalid function layout"))
     }
     val functions = ir.functions.map(f => f.id -> f).toMap
-    def function(id: FunctionId, params: Vector[Operand]): StorageFunctionDef = {
+    def function(id: FunctionId, params: Vector[Operand]): IntentionFunction = {
       val f = functions.getOrElse(id, throw new IllegalArgumentException(s"unresolved function $id"))
       require(f.inputs.map(_.`type`) == Vector(ir.entry.`type`) ++ params.map(operand), "function signature mismatch")
       f
@@ -124,7 +124,7 @@ object StorageIRJson {
     def guard(g: Operand): Unit = require(operand(g) == UIntType(1), "guard must be one bit")
     def index(i: Operand): Unit = require(operand(i).isInstanceOf[UIntType], "index must be unsigned")
     def field(path: Option[Vector[FieldStep]]): IntentionType = path match {
-      case Some(p) => require(p.nonEmpty, "field writes must select a member"); StorageLayout.field(ir.entry, p)._1
+      case Some(p) => require(p.nonEmpty, "field writes must select a member"); IntentionLayout.field(ir.entry, p)._1
       case None => ir.entry.`type`
     }
     ir.operations.foreach { op =>

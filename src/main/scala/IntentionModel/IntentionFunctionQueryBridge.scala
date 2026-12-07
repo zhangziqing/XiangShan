@@ -34,7 +34,7 @@ private[IntentionModel] class StorageFunctionQueryBridge(
   exposeOverflow: Boolean = false
 ) extends BlackBox with HasBlackBoxInline {
   require(results.nonEmpty && (parameters ++ results).forall(_ > 0))
-  private val abi = StorageFunctionCompiler.bridge(ujson.Obj(
+  private val abi = IntentionFunctionCompiler.bridge(ujson.Obj(
     "kind" -> "query", "storage" -> storage.value, "op" -> op.value, "function" -> function.value,
     "parameters" -> ujson.Arr.from(parameters), "results" -> ujson.Arr.from(results),
     "overflow" -> exposeOverflow))

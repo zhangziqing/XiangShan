@@ -99,14 +99,14 @@ final case class IntentionIR(
   initial: InitialState,
   values: Vector[IntentionValue],
   operations: Vector[IntentionOperation],
-  functions: Vector[StorageFunctionDef] = Vector.empty
+  functions: Vector[IntentionFunction] = Vector.empty
 )
 
 object IntentionIR {
   val CurrentVersion = 7
 }
 
-object StorageLayout {
+object IntentionLayout {
   val Packing = "chisel-asUInt-lsb-first-v1"
 
   def width(tpe: IntentionType): Int = tpe match {
@@ -194,21 +194,21 @@ private[IntentionModel] final case class StoragePendingIRAnnotation(finish: () =
   extends NoTargetAnnotation with Unserializable
 
 /** Explicit per-elaboration ownership: IDs restart in a new session. */
-final class StorageIRSession {
+final class IntentionIRSession {
   private var nextId = 0L
   private val artifacts = ArrayBuffer.empty[IntentionIR]
   private var nextFunctionId = 0L
-  private val functionArtifacts = ArrayBuffer.empty[StorageFunctionDef]
+  private val functionArtifacts = ArrayBuffer.empty[IntentionFunction]
   private[IntentionModel] def allocateFunction(): FunctionId = {
     val id = FunctionId(nextFunctionId)
     nextFunctionId = Math.addExact(nextFunctionId, 1L)
     id
   }
-  private[IntentionModel] def recordFunction(f: StorageFunctionDef): Unit = {
+  private[IntentionModel] def recordFunction(f: IntentionFunction): Unit = {
     require(!functionArtifacts.exists(_.id == f.id), "duplicate function ID")
     functionArtifacts += f
   }
-  def functions: Vector[StorageFunctionDef] = functionArtifacts.toVector
+  def functions: Vector[IntentionFunction] = functionArtifacts.toVector
   private[IntentionModel] def allocate(): IntentionId = {
     val id = IntentionId(nextId)
     nextId = Math.addExact(nextId, 1L)
@@ -226,7 +226,7 @@ private[IntentionModel] final case class StorageWritePort(
 )
 
 /** Data identities live only here and are released after Stage sealing. */
-final class StorageIRBuilder(
+final class IntentionIRBuilder(
   val id: IntentionId, val entries: Int, val layout: EntryLayout, val initial: InitialState
 ) {
   private final case class Captured(id: ValueId, data: Data, tpe: IntentionType, read: Option[OpId])
@@ -237,10 +237,10 @@ final class StorageIRBuilder(
   private[IntentionModel] def function[T <: Data, R <: Data](
     makeInput: () => T, makeParams: Vector[() => Data],
     callback: (T, Vector[Data]) => R, normalize: Option[() => R], source: SourceLoc
-  )(implicit session: StorageIRSession): (FunctionId, R) = {
+  )(implicit session: IntentionIRSession): (FunctionId, R) = {
     open()
     val fid = session.allocateFunction()
-    val module = chisel3.Module(new StorageFunctionModule(fid, makeInput, makeParams,
+    val module = chisel3.Module(new IntentionFunctionModule(fid, makeInput, makeParams,
       callback, normalize, source, session))
     module.arguments.foreach(argument => argument := 0.U.asTypeOf(argument))
     functionIds += fid
@@ -252,7 +252,7 @@ final class StorageIRBuilder(
   private[IntentionModel] def nextOp: OpId = { open(); OpId(ops.size) }
   private[IntentionModel] def capture(data: Data, tpe: IntentionType, read: Option[OpId] = None): ValueId = {
     open()
-    require(data.getWidth == StorageLayout.width(tpe), "captured value width mismatch")
+    require(data.getWidth == IntentionLayout.width(tpe), "captured value width mismatch")
     val value = ValueId(captured.size)
     captured += Captured(value, data, tpe, read)
     value
@@ -310,14 +310,14 @@ final class StorageIRBuilder(
   /** Called explicitly by the Stage annotation conversion after elaboration. */
   def seal(
     instancePath: String, clock: SignalRef, reset: ResetSpec, resolve: Data => SignalRef,
-    definitions: Vector[StorageFunctionDef] = Vector.empty
+    definitions: Vector[IntentionFunction] = Vector.empty
   ): IntentionIR = sealedIR.getOrElse {
     require(closed, "close capture before sealing")
     val values = captured.map { c =>
       val binding = c.read match {
         case Some(op) => ReadResultValue(op, resolve(c.data))
         case None => c.data.litOption match {
-          case Some(bits) => ConstantValue(bits & StorageLayout.mask(StorageLayout.width(c.tpe)))
+          case Some(bits) => ConstantValue(bits & IntentionLayout.mask(IntentionLayout.width(c.tpe)))
           case None => SignalValue(resolve(c.data))
         }
       }

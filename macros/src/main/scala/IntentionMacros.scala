@@ -4,7 +4,7 @@ package xiangshan.macros
 import scala.reflect.macros.blackbox
 
 /** Close Storage callbacks over explicit hardware inputs at their call site. */
-object StorageMacros {
+object IntentionMacros {
   def capture[T: c.WeakTypeTag, R: c.WeakTypeTag](c: blackbox.Context)(f: c.Tree): c.Tree =
     captured(c)(f)
 
@@ -150,6 +150,6 @@ object StorageMacros {
     }.transform(localized.body)
     val callback = q"($entry: ${localized.vparams.head.tpt}, $environment: _root_.scala.Vector[_root_.scala.Vector[_root_.chisel3.Data]]) => $rewritten"
     c.untypecheck(rebindTypes.transform(
-      q"_root_.utils.QueueModel.StorageFunctionCapture.grouped(_root_.scala.Vector(..$inputs), $callback)"))
+      q"_root_.utils.QueueModel.IntentionFunctionCapture.grouped(_root_.scala.Vector(..$inputs), $callback)"))
   }
 }
