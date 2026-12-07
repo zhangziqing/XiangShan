@@ -63,7 +63,7 @@ class ModelStorage[T <: Data](
     require(Module.clock eq clock, "ModelStorage does not support per-operation clock overrides")
     require(Module.reset eq reset, "ModelStorage does not support per-operation reset overrides")
   }
-  private def capture(data: UInt, width: Int, tpe: StorageType): ValueId = {
+  private def capture(data: UInt, width: Int, tpe: IntentionType): ValueId = {
     val wire = Wire(UInt(width.W))
     wire := data
     wires += wire
@@ -142,7 +142,7 @@ class ModelStorage[T <: Data](
     }
   }
   private def queryFunction(
-    function: FunctionId, params: Vector[ValueId], types: Vector[StorageType],
+    function: FunctionId, params: Vector[ValueId], types: Vector[IntentionType],
     enabled: Option[ValueId] = None, checkOverflow: Boolean = false
   ): Vector[UInt] = {
     val bridge = Module(new StorageFunctionQueryBridge(builder.id, builder.nextOp, function,
@@ -282,7 +282,7 @@ object StorageReadBridgeMode {
 }
 
 /** One pure current-state query per source read, independent of entry count. */
-class StorageReadBridge(width: Int, storageId: StorageId, opId: OpId)
+class StorageReadBridge(width: Int, storageId: IntentionId, opId: OpId)
   extends BlackBox with HasBlackBoxInline {
   require(width > 0, "DPI read width must be positive")
   private val abi = StorageFunctionCompiler.bridge(ujson.Obj(
@@ -306,7 +306,7 @@ private[IntentionModel] class StorageReadBatchIO(width: Int, count: Int) extends
 }
 
 /** All read sites share one query boundary. Any address change refreshes every port. */
-private[IntentionModel] class StorageReadBatchBridge(width: Int, storageId: StorageId, count: Int)
+private[IntentionModel] class StorageReadBatchBridge(width: Int, storageId: IntentionId, count: Int)
   extends BlackBox with HasBlackBoxInline {
   require(width > 0, "DPI read width must be positive")
   require(count > 0, "A batch read bridge requires at least one read")
@@ -338,7 +338,7 @@ class StorageCycleIO(widths: Vector[(Int, Int)], extras: Vector[(String, Int)] =
   * Reset is sampled only at a clock edge, even when its source is asynchronous.
   */
 class StorageCycleBridge(
-  storageId: StorageId, widths: Vector[(Int, Int)], initialized: Boolean,
+  storageId: IntentionId, widths: Vector[(Int, Int)], initialized: Boolean,
   extras: Vector[(String, Int)] = Vector.empty, extraGuards: Vector[String] = Vector.empty
 )
   extends BlackBox with HasBlackBoxInline {
@@ -370,7 +370,7 @@ object StorageDPIEmitter {
     arguments
   }
 
-  private[IntentionModel] def callbackOperands(operations: Vector[StorageOp]): Vector[(String, ValueId)] =
+  private[IntentionModel] def callbackOperands(operations: Vector[IntentionOperation]): Vector[(String, ValueId)] =
     operations.flatMap {
       case UpdateOp(id, _, guard, _, params, _) =>
         Vector(s"function_guard_${id.value}" -> guard.value) ++
@@ -382,15 +382,15 @@ object StorageDPIEmitter {
       case _ => Vector.empty
     }
 
-  private[IntentionModel] def callbackGuards(operations: Vector[StorageOp]): Vector[String] = operations.collect {
+  private[IntentionModel] def callbackGuards(operations: Vector[IntentionOperation]): Vector[String] = operations.collect {
     case op: UpdateOp => s"function_guard_${op.id.value}"
     case op: CamWriteOp => s"function_guard_${op.id.value}"
   }
 
-  def cpp(models: Vector[StorageIR]): String =
+  def cpp(models: Vector[IntentionIR]): String =
     StorageFunctionArtifacts.compile(models).files.toMap.apply("storage_dpi.cpp")
 
-  def emit(models: Vector[StorageIR], directory: Path): Unit =
+  def emit(models: Vector[IntentionIR], directory: Path): Unit =
     StorageFunctionArtifacts.emit(StorageFunctionArtifacts.compile(models), directory)
 }
 
@@ -450,7 +450,7 @@ object StorageModelStage {
     generator: () => RawModule,
     buildDirectory: Path,
     backend: StorageBackend = StorageBackend.RTL
-  ): Vector[StorageIR] = {
+  ): Vector[IntentionIR] = {
     val build = buildDirectory.toAbsolutePath.normalize()
     withBackend(StorageBackendAnnotation(backend), build) { session =>
       (new top.XiangShanStage).execute(
@@ -461,7 +461,7 @@ object StorageModelStage {
     }
   }
 
-  private[IntentionModel] def artifacts(models: Vector[StorageIR], build: Path): Unit = {
+  private[IntentionModel] def artifacts(models: Vector[IntentionIR], build: Path): Unit = {
     val generated = build.resolve("generated-src")
     StorageDPIEmitter.emit(models, generated)
   }

@@ -13,7 +13,7 @@ object StorageFunctionArtifacts {
 
   private val obsolete = "storage-layout-[0-9]+\\.fir".r
 
-  private[IntentionModel] def compile(models: Vector[StorageIR]): StorageCompiledArtifacts =
+  private[IntentionModel] def compile(models: Vector[IntentionIR]): StorageCompiledArtifacts =
     compileDescriptors(ujson.Arr.from(models.sortBy(_.id.value).map(ir => ujson.read(StorageIRJson.encode(ir)))))
 
   private[IntentionModel] def compileDescriptors(input: ujson.Value): StorageCompiledArtifacts = {

@@ -30,7 +30,7 @@ private[IntentionModel] class StorageFunctionQueryIO(
 
 /** A combinational query, refreshed by explicit parameters and state publication. */
 private[IntentionModel] class StorageFunctionQueryBridge(
-  storage: StorageId, op: OpId, function: FunctionId, parameters: Vector[Int], results: Vector[Int],
+  storage: IntentionId, op: OpId, function: FunctionId, parameters: Vector[Int], results: Vector[Int],
   exposeOverflow: Boolean = false
 ) extends BlackBox with HasBlackBoxInline {
   require(results.nonEmpty && (parameters ++ results).forall(_ > 0))

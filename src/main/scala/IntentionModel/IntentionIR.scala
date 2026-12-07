@@ -11,36 +11,36 @@ import firrtl.stage.FirrtlCircuitAnnotation
 import scala.collection.mutable.ArrayBuffer
 import utils.QueueModel.FieldOf
 
-final case class StorageId(value: Long)
+final case class IntentionId(value: Long)
 final case class OpId(value: Int)
 final case class ValueId(value: Int)
 final case class SourceLoc(file: String, line: Int, column: Option[Int] = None)
 
-sealed trait StorageType
-final case class UIntType(width: Int) extends StorageType
-final case class SIntType(width: Int) extends StorageType
+sealed trait IntentionType
+final case class UIntType(width: Int) extends IntentionType
+final case class SIntType(width: Int) extends IntentionType
 /** Fields follow Chisel getElements order, from least to most significant. */
-final case class BundleType(fields: Vector[(String, StorageType)]) extends StorageType
-final case class VecType(size: Int, element: StorageType) extends StorageType
+final case class BundleType(fields: Vector[(String, IntentionType)]) extends IntentionType
+final case class VecType(size: Int, element: IntentionType) extends IntentionType
 
 sealed trait FieldStep
 final case class BundleField(name: String) extends FieldStep
 final case class VecElement(index: Int) extends FieldStep
 final case class EntryField(path: Vector[FieldStep], offset: Int, width: Int, signed: Boolean)
 final case class EntryLayout(
-  @upickle.implicits.key("shape") `type`: StorageType,
+  @upickle.implicits.key("shape") `type`: IntentionType,
   @upickle.implicits.key("totalWidth") width: Int,
   @upickle.implicits.key("leaves") fields: Vector[EntryField],
   packing: String
 )
 
 /** A source-level, elaborated FIRRTL target, before lowering or renaming. */
-final case class SignalRef(target: String, tpe: StorageType)
+final case class SignalRef(target: String, tpe: IntentionType)
 sealed trait ValueBinding
 final case class SignalValue(signal: SignalRef) extends ValueBinding
 final case class ConstantValue(bits: BigInt) extends ValueBinding
 final case class ReadResultValue(op: OpId, signal: SignalRef) extends ValueBinding
-final case class StorageValue(id: ValueId, tpe: StorageType, binding: ValueBinding)
+final case class IntentionValue(id: ValueId, tpe: IntentionType, binding: ValueBinding)
 final case class Operand(value: ValueId)
 /** Reset semantics of the executable model, with the source signal's identity.
   * A clock-sampled model uses synchronous=true even for an AsyncReset source;
@@ -54,17 +54,17 @@ final case class FieldInitialValue(path: Vector[FieldStep], value: BigInt)
 /** Omitted fields receive no reset assignment and retain their normal write behavior. */
 final case class FieldInitialState(fields: Vector[Vector[FieldInitialValue]]) extends InitialState
 
-sealed trait StorageOp { def id: OpId; def ordinal: Int; def source: SourceLoc }
+sealed trait IntentionOperation { def id: OpId; def ordinal: Int; def source: SourceLoc }
 final case class ReadOp(
   id: OpId, ordinal: Int, index: Operand, result: ValueId, source: SourceLoc
-) extends StorageOp
+) extends IntentionOperation
 final case class WriteOp(
   id: OpId, ordinal: Int, guard: Operand, index: Operand, value: Operand, source: SourceLoc
-) extends StorageOp
+) extends IntentionOperation
 final case class WriteFieldOp(
   id: OpId, ordinal: Int, guard: Operand, index: Operand,
   fieldPath: Vector[FieldStep], value: Operand, source: SourceLoc
-) extends StorageOp
+) extends IntentionOperation
 
 sealed trait CamQuery
 case object AnyMatch extends CamQuery
@@ -75,41 +75,41 @@ final case class CamQueryOp(
   id: OpId, ordinal: Int, query: CamQuery, predicate: FunctionId,
   params: Vector[Operand], results: Vector[ValueId], source: SourceLoc,
   enabled: Option[Operand] = None
-) extends StorageOp
+) extends IntentionOperation
 final case class CamWriteOp(
   id: OpId, ordinal: Int, guard: Operand, predicate: FunctionId,
   params: Vector[Operand], fieldPath: Option[Vector[FieldStep]], value: Operand, source: SourceLoc
-) extends StorageOp
+) extends IntentionOperation
 final case class UpdateOp(
   id: OpId, ordinal: Int, guard: Operand, transform: FunctionId, params: Vector[Operand], source: SourceLoc
-) extends StorageOp
+) extends IntentionOperation
 final case class ForeachOp(
   id: OpId, ordinal: Int, transform: FunctionId, params: Vector[Operand], results: Vector[ValueId], source: SourceLoc
-) extends StorageOp
+) extends IntentionOperation
 
 /** Immutable boundary IR: no Chisel objects, callbacks, or runtime state. */
-final case class StorageIR(
+final case class IntentionIR(
   schemaVersion: Int,
-  id: StorageId,
+  id: IntentionId,
   instancePath: Option[String],
   entries: Int,
   entry: EntryLayout,
   clock: SignalRef,
   reset: ResetSpec,
   initial: InitialState,
-  values: Vector[StorageValue],
-  operations: Vector[StorageOp],
+  values: Vector[IntentionValue],
+  operations: Vector[IntentionOperation],
   functions: Vector[StorageFunctionDef] = Vector.empty
 )
 
-object StorageIR {
+object IntentionIR {
   val CurrentVersion = 7
 }
 
 object StorageLayout {
   val Packing = "chisel-asUInt-lsb-first-v1"
 
-  def width(tpe: StorageType): Int = tpe match {
+  def width(tpe: IntentionType): Int = tpe match {
     case UIntType(w) => require(w > 0, "UInt width must be positive"); w
     case SIntType(w) => require(w > 0, "SInt width must be positive"); w
     case BundleType(fields) =>
@@ -122,8 +122,8 @@ object StorageLayout {
       Math.multiplyExact(size, width(element))
   }
 
-  def apply(shape: StorageType): EntryLayout = {
-    def flatten(tpe: StorageType, path: Vector[FieldStep], offset: Int): Vector[EntryField] = tpe match {
+  def apply(shape: IntentionType): EntryLayout = {
+    def flatten(tpe: IntentionType, path: Vector[FieldStep], offset: Int): Vector[EntryField] = tpe match {
       case UIntType(w) => Vector(EntryField(path, offset, w, signed = false))
       case SIntType(w) => Vector(EntryField(path, offset, w, signed = true))
       case BundleType(fields) =>
@@ -142,7 +142,7 @@ object StorageLayout {
   }
 
   def fromData(data: Data): EntryLayout = {
-    def shape(d: Data): StorageType = d match {
+    def shape(d: Data): IntentionType = d match {
       case u: UInt => UIntType(u.getWidth)
       case s: SInt => SIntType(s.getWidth)
       case b: Bundle => BundleType(b.elements.toVector.map { case (name, child) => name -> shape(child) })
@@ -158,7 +158,7 @@ object StorageLayout {
   }
 
   /** Resolve a static member, including aggregate members, at generation time. */
-  def field(layout: EntryLayout, path: Vector[FieldStep]): (StorageType, Int, Int) = {
+  def field(layout: EntryLayout, path: Vector[FieldStep]): (IntentionType, Int, Int) = {
     val (selected, offset) = path.foldLeft((layout.`type`, 0)) {
       case ((BundleType(fields), base), BundleField(name)) =>
         val index = fields.indexWhere(_._1 == name)
@@ -196,7 +196,7 @@ private[IntentionModel] final case class StoragePendingIRAnnotation(finish: () =
 /** Explicit per-elaboration ownership: IDs restart in a new session. */
 final class StorageIRSession {
   private var nextId = 0L
-  private val artifacts = ArrayBuffer.empty[StorageIR]
+  private val artifacts = ArrayBuffer.empty[IntentionIR]
   private var nextFunctionId = 0L
   private val functionArtifacts = ArrayBuffer.empty[StorageFunctionDef]
   private[IntentionModel] def allocateFunction(): FunctionId = {
@@ -209,16 +209,16 @@ final class StorageIRSession {
     functionArtifacts += f
   }
   def functions: Vector[StorageFunctionDef] = functionArtifacts.toVector
-  private[IntentionModel] def allocate(): StorageId = {
-    val id = StorageId(nextId)
+  private[IntentionModel] def allocate(): IntentionId = {
+    val id = IntentionId(nextId)
     nextId = Math.addExact(nextId, 1L)
     id
   }
-  private[IntentionModel] def record(ir: StorageIR): Unit = {
+  private[IntentionModel] def record(ir: IntentionIR): Unit = {
     require(!artifacts.exists(_.id == ir.id), "duplicate storage instance ID")
     artifacts += ir
   }
-  def models: Vector[StorageIR] = artifacts.toVector
+  def models: Vector[IntentionIR] = artifacts.toVector
 }
 
 private[IntentionModel] final case class StorageWritePort(
@@ -227,11 +227,11 @@ private[IntentionModel] final case class StorageWritePort(
 
 /** Data identities live only here and are released after Stage sealing. */
 final class StorageIRBuilder(
-  val id: StorageId, val entries: Int, val layout: EntryLayout, val initial: InitialState
+  val id: IntentionId, val entries: Int, val layout: EntryLayout, val initial: InitialState
 ) {
-  private final case class Captured(id: ValueId, data: Data, tpe: StorageType, read: Option[OpId])
+  private final case class Captured(id: ValueId, data: Data, tpe: IntentionType, read: Option[OpId])
   private val captured = ArrayBuffer.empty[Captured]
-  private val ops = ArrayBuffer.empty[StorageOp]
+  private val ops = ArrayBuffer.empty[IntentionOperation]
   private val functionIds = ArrayBuffer.empty[FunctionId]
 
   private[IntentionModel] def function[T <: Data, R <: Data](
@@ -247,10 +247,10 @@ final class StorageIRBuilder(
     (fid, module.resultType)
   }
   private var closed = false
-  private var sealedIR: Option[StorageIR] = None
+  private var sealedIR: Option[IntentionIR] = None
   private def open(): Unit = require(!closed && sealedIR.isEmpty, "storage capture is closed")
   private[IntentionModel] def nextOp: OpId = { open(); OpId(ops.size) }
-  private[IntentionModel] def capture(data: Data, tpe: StorageType, read: Option[OpId] = None): ValueId = {
+  private[IntentionModel] def capture(data: Data, tpe: IntentionType, read: Option[OpId] = None): ValueId = {
     open()
     require(data.getWidth == StorageLayout.width(tpe), "captured value width mismatch")
     val value = ValueId(captured.size)
@@ -271,7 +271,7 @@ final class StorageIRBuilder(
       case None => WriteOp(op, ops.size, Operand(guard), Operand(index), Operand(value), source)
     })
   }
-  private[IntentionModel] def operations: Vector[StorageOp] = ops.toVector
+  private[IntentionModel] def operations: Vector[IntentionOperation] = ops.toVector
   private[IntentionModel] def update(
     guard: ValueId, function: FunctionId, params: Vector[ValueId], source: SourceLoc
   ): Unit = {
@@ -279,7 +279,7 @@ final class StorageIRBuilder(
     ops += UpdateOp(op, ops.size, Operand(guard), function, params.map(Operand), source)
   }
   private[IntentionModel] def foreach(
-    function: FunctionId, params: Vector[ValueId], results: Vector[Data], tpe: StorageType, source: SourceLoc
+    function: FunctionId, params: Vector[ValueId], results: Vector[Data], tpe: IntentionType, source: SourceLoc
   ): Unit = {
     val op = nextOp
     val ids = results.map(capture(_, tpe, Some(op)))
@@ -287,7 +287,7 @@ final class StorageIRBuilder(
   }
   private[IntentionModel] def camQuery(
     query: CamQuery, function: FunctionId, params: Vector[ValueId],
-    results: Vector[(Data, StorageType)], source: SourceLoc, enabled: Option[ValueId] = None
+    results: Vector[(Data, IntentionType)], source: SourceLoc, enabled: Option[ValueId] = None
   ): Unit = {
     val op = nextOp
     val ids = results.map { case (data, tpe) => capture(data, tpe, Some(op)) }
@@ -311,7 +311,7 @@ final class StorageIRBuilder(
   def seal(
     instancePath: String, clock: SignalRef, reset: ResetSpec, resolve: Data => SignalRef,
     definitions: Vector[StorageFunctionDef] = Vector.empty
-  ): StorageIR = sealedIR.getOrElse {
+  ): IntentionIR = sealedIR.getOrElse {
     require(closed, "close capture before sealing")
     val values = captured.map { c =>
       val binding = c.read match {
@@ -321,12 +321,12 @@ final class StorageIRBuilder(
           case None => SignalValue(resolve(c.data))
         }
       }
-      StorageValue(c.id, c.tpe, binding)
+      IntentionValue(c.id, c.tpe, binding)
     }.toVector
     val byId = definitions.map(f => f.id -> f).toMap
     val functions = functionIds.map(fid => byId.getOrElse(fid,
       throw new IllegalArgumentException(s"function $fid has not been lowered"))).toVector
-    val ir = StorageIR(StorageIR.CurrentVersion, id, Some(instancePath), entries, layout, clock, reset, initial,
+    val ir = IntentionIR(IntentionIR.CurrentVersion, id, Some(instancePath), entries, layout, clock, reset, initial,
       values, ops.toVector, functions)
     sealedIR = Some(ir)
     captured.clear()
