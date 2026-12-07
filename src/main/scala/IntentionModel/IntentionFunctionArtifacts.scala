@@ -17,7 +17,7 @@ object IntentionFunctionArtifacts {
     compileDescriptors(ujson.Arr.from(models.sortBy(_.id.value).map(ir => ujson.read(IntentionIRJson.encode(ir)))))
 
   private[IntentionModel] def compileDescriptors(input: ujson.Value): IntentionCompiledArtifacts = {
-    val files = IntentionFunctionCompiler.request("", input)("files").obj.toVector
+    val files = IntentionFunctionCompiler.request(input)("files").obj.toVector
       .map { case (name, source) => name -> source.str }.sortBy(_._1)
     files.foreach { case (name, _) =>
       val path = Paths.get(name)

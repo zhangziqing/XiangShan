@@ -79,7 +79,6 @@ class IntentionFunctionPhase extends Phase {
     functions.foreach { a =>
       val module = modules(a.module).asInstanceOf[firrtl.ir.Module]
       val original = firrtl.ir.Circuit(firrtl.ir.NoInfo, Seq(module), module.name).serialize
-      IntentionFunctionCompiler.validate(module)
       a.session.recordFunction(IntentionFunction(a.id, a.module, a.source,
         a.inputs, a.output, a.inputClasses, a.outputClass, original))
     }
