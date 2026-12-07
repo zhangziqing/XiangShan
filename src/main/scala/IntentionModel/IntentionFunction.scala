@@ -41,7 +41,7 @@ private[IntentionModel] class IntentionFunctionModule[T <: Data, R <: Data](
   private val prototype = makeInput()
   private val parameters = makeParams.map(_())
   private val prototypes = prototype +: parameters
-  private val layouts = prototypes.map(IntentionLayout.fromData)
+  private val layouts = prototypes.map(EntryLayout.fromData)
   require(layouts.forall(_.width > 0), "function inputs must have positive known widths")
   private val input = IO(Input(prototype)).suggestName("argument_0")
   val arguments: Vector[Data] = Vector(input) ++ layouts.tail.zipWithIndex.map { case (layout, i) =>
@@ -56,7 +56,7 @@ private[IntentionModel] class IntentionFunctionModule[T <: Data, R <: Data](
   }.getOrElse(raw)
   require(normalized.isWidthKnown, "function result must have explicit, known widths")
   val resultType: R = chiselTypeOf(normalized)
-  private val resultLayout = IntentionLayout.fromData(resultType)
+  private val resultLayout = EntryLayout.fromData(resultType)
   require(resultLayout.width > 0, "function output must have a positive known width")
   val result = IO(Output(UInt(resultLayout.width.W)))
   result := normalized.asUInt

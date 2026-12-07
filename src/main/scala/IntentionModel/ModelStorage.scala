@@ -36,7 +36,7 @@ class ModelStorage[T <: Data](
   private val clock = Module.clock
   private val reset = Module.reset
   require(entries > 0, "Storage capacity must be positive")
-  private val layout = IntentionLayout.fromData(gen)
+  private val layout = EntryLayout.fromData(gen)
   private val initial: InitialState = initContents match {
     case None => UnspecifiedInitialState
     case Some(values) =>
@@ -105,14 +105,14 @@ class ModelStorage[T <: Data](
     val capturedIndex = address(index)
     val normalized = Wire(prototype.cloneType)
     normalized := content
-    val tpe = path.map(IntentionLayout.field(layout, _)._1).getOrElse(layout.`type`)
-    val value = capture(normalized.asUInt, IntentionLayout.width(tpe), tpe)
+    val tpe = path.map(EntryLayout.field(layout, _)._1).getOrElse(layout.`type`)
+    val value = capture(normalized.asUInt, EntryLayout.width(tpe), tpe)
     builder.write(guard, capturedIndex, value, path, location)
   }
   override final def write(index: UInt, content: T): Unit =
     recordWrite(index, gen, content, None, source)
   override final def writeField[D <: Data](index: UInt, field: FieldOf[T, D], content: D): Unit =
-    recordWrite(index, field.select(gen.cloneType), content, Some(IntentionLayout.path(field.path)), source)
+    recordWrite(index, field.select(gen.cloneType), content, Some(EntryLayout.path(field.path)), source)
 
   private def predicate[P](
     f: (T, P) => Bool, param: P, location: SourceLoc
@@ -121,7 +121,7 @@ class ModelStorage[T <: Data](
       val (fid, _) = builder.function(() => gen.cloneType, inputs.map(data => () => data.cloneType),
         (entry: T, args: Vector[Data]) => f(entry, rebuild(args)), None, location)
       val values = inputs.map { data =>
-        val paramLayout = IntentionLayout.fromData(data)
+        val paramLayout = EntryLayout.fromData(data)
         capture(data.asUInt, paramLayout.width, paramLayout.`type`)
       }
       (fid, values)
@@ -146,7 +146,7 @@ class ModelStorage[T <: Data](
     enabled: Option[ValueId] = None, checkOverflow: Boolean = false
   ): Vector[UInt] = {
     val bridge = Module(new IntentionFunctionQueryBridge(builder.id, builder.nextOp, function,
-      params.map(builder.data(_).getWidth), types.map(IntentionLayout.width), checkOverflow))
+      params.map(builder.data(_).getWidth), types.map(EntryLayout.width), checkOverflow))
     functionQueries += bridge
     // Use the caller's clock, reset and when scope, just like RegStorage.camRead.
     if (checkOverflow) chisel3.assert(!bridge.io.overflow, "camRead hit count exceeds maxHits")
@@ -161,7 +161,7 @@ class ModelStorage[T <: Data](
     val (fid, prototype) = builder.function(() => gen.cloneType,
       captured.inputs.map(data => () => data.cloneType), captured.body, normalize, location)
     val params = captured.inputs.map { data =>
-      val layout = IntentionLayout.fromData(data)
+      val layout = EntryLayout.fromData(data)
       capture(data.asUInt, layout.width, layout.`type`)
     }
     (fid, params, prototype)
@@ -177,7 +177,7 @@ class ModelStorage[T <: Data](
     context()
     val location = source
     val (fid, params, prototype) = capturedFunction(captured, None, location)
-    val tpe = IntentionLayout.fromData(prototype).`type`
+    val tpe = EntryLayout.fromData(prototype).`type`
     val results = queryFunction(fid, params, Vector.fill(entries)(tpe))
     builder.foreach(fid, params, results.map(x => x: Data), tpe, location)
     results.map(_.asTypeOf(prototype).readOnly)
@@ -219,14 +219,14 @@ class ModelStorage[T <: Data](
     val guard = capture(when.cond.asUInt, 1, UIntType(1))
     val normalized = Wire(prototype.cloneType)
     normalized := content
-    val tpe = path.map(IntentionLayout.field(layout, _)._1).getOrElse(layout.`type`)
-    val value = capture(normalized.asUInt, IntentionLayout.width(tpe), tpe)
+    val tpe = path.map(EntryLayout.field(layout, _)._1).getOrElse(layout.`type`)
+    val value = capture(normalized.asUInt, EntryLayout.width(tpe), tpe)
     builder.camWrite(fid, guard, params, path, value, location)
   }
   override final def camWrite[P](f: (T, P) => Bool, param: P, content: T): Unit =
     recordCamWrite(f, param, gen, content, None, source)
   override final def camWrite[P, D <: Data](f: (T, P) => Bool, param: P, field: FieldOf[T, D], content: D): Unit =
-    recordCamWrite(f, param, field.select(gen.cloneType), content, Some(IntentionLayout.path(field.path)), source)
+    recordCamWrite(f, param, field.select(gen.cloneType), content, Some(EntryLayout.path(field.path)), source)
 
   owner.registerIntentionCallback(() => {
     val ports = builder.writes

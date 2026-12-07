@@ -106,7 +106,7 @@ object IntentionIR {
   val CurrentVersion = 7
 }
 
-object IntentionLayout {
+object EntryLayout {
   val Packing = "chisel-asUInt-lsb-first-v1"
 
   def width(tpe: IntentionType): Int = tpe match {
@@ -122,7 +122,7 @@ object IntentionLayout {
       Math.multiplyExact(size, width(element))
   }
 
-  def apply(shape: IntentionType): EntryLayout = {
+  def get(shape: IntentionType): EntryLayout = {
     def flatten(tpe: IntentionType, path: Vector[FieldStep], offset: Int): Vector[EntryField] = tpe match {
       case UIntType(w) => Vector(EntryField(path, offset, w, signed = false))
       case SIntType(w) => Vector(EntryField(path, offset, w, signed = true))
@@ -154,7 +154,7 @@ object IntentionLayout {
       case _: Record => throw new IllegalArgumentException("custom/opaque Records are unsupported")
       case _ => throw new IllegalArgumentException(s"unsupported storage data type: ${d.getClass.getName}")
     }
-    apply(shape(data))
+    get(shape(data))
   }
 
   /** Resolve a static member, including aggregate members, at generation time. */
@@ -252,7 +252,7 @@ final class IntentionIRBuilder(
   private[IntentionModel] def nextOp: OpId = { open(); OpId(ops.size) }
   private[IntentionModel] def capture(data: Data, tpe: IntentionType, read: Option[OpId] = None): ValueId = {
     open()
-    require(data.getWidth == IntentionLayout.width(tpe), "captured value width mismatch")
+    require(data.getWidth == EntryLayout.width(tpe), "captured value width mismatch")
     val value = ValueId(captured.size)
     captured += Captured(value, data, tpe, read)
     value
@@ -317,7 +317,7 @@ final class IntentionIRBuilder(
       val binding = c.read match {
         case Some(op) => ReadResultValue(op, resolve(c.data))
         case None => c.data.litOption match {
-          case Some(bits) => ConstantValue(bits & IntentionLayout.mask(IntentionLayout.width(c.tpe)))
+          case Some(bits) => ConstantValue(bits & EntryLayout.mask(EntryLayout.width(c.tpe)))
           case None => SignalValue(resolve(c.data))
         }
       }

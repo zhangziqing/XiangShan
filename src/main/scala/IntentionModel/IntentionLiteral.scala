@@ -20,7 +20,7 @@ object IntentionLiteral {
           case _ => throw new IllegalArgumentException("initializer shape differs from storage entry")
         }
         member.litOption.map(literal =>
-          FieldInitialValue(leaf.path, literal & IntentionLayout.mask(leaf.width)))
+          FieldInitialValue(leaf.path, literal & EntryLayout.mask(leaf.width)))
       }
     }.toVector
     FieldInitialState(fields)
