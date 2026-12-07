@@ -2,15 +2,12 @@
 #pragma once
 
 #include <array>
-#include <atomic>
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <tuple>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
-#include <vector>
 
 namespace intention {
 
@@ -88,120 +85,18 @@ template<unsigned... Widths> struct StorageFieldColumns {
   };
 };
 
-/** A value-to-indices multimap. Zero entries are implicit, including at reset.
-  * Bucket order is private; the returned mask preserves ascending CAM priority.
-  */
-template<std::size_t Entries>
-class StorageEqualityIndex {
-  std::unordered_map<std::uint64_t, std::vector<std::size_t>> buckets_;
-  std::array<std::size_t, Entries> positions_{};
-  std::bitset<Entries> nonzero_{};
-public:
-  StorageEqualityIndex() = default;
-  StorageEqualityIndex(const StorageEqualityIndex &) = delete;
-  StorageEqualityIndex &operator=(const StorageEqualityIndex &) = delete;
-  void replace(std::size_t index, std::uint64_t before, std::uint64_t after) {
-    if (before == after) return;
-    if (before != 0) {
-      auto found = buckets_.find(before);
-      auto &indices = found->second;
-      const auto last = indices.back();
-      indices[positions_[index]] = last;
-      positions_[last] = positions_[index];
-      indices.pop_back();
-      if (indices.empty()) buckets_.erase(found);
-    }
-    if (after != 0) {
-      auto &indices = buckets_[after];
-      positions_[index] = indices.size();
-      indices.push_back(index);
-    }
-    nonzero_[index] = after != 0;
-  }
-  std::bitset<Entries> equal(std::uint64_t value) const {
-    if (value == 0) return ~nonzero_;
-    std::bitset<Entries> matches;
-    auto found = buckets_.find(value);
-    if (found != buckets_.end())
-      for (auto index : found->second) matches[index] = true;
-    return matches;
-  }
-};
-
-/** Only declared equality columns own indices. The journal describes changes
-  * since assignment from parent; it contains each changed entry at most once.
-  */
-template<std::size_t Entries, class IndexedFields, bool HasIndices, unsigned... FieldWidths>
-struct StorageIndexState {
-  template<std::size_t... Field>
-  static auto columns(std::index_sequence<Field...>) -> std::tuple<
-    std::conditional_t<(FieldWidths > 1 && IndexedFields::template contains<Field>()),
-      StorageEqualityIndex<Entries>, std::integral_constant<std::size_t, Field>>...>;
-  decltype(columns(std::make_index_sequence<sizeof...(FieldWidths)>{})) equalities{};
-  // Identity distinguishes independent objects even when their addresses recur.
-  inline static std::atomic<std::uint64_t> identities{1};
-  const std::uint64_t identity = identities.fetch_add(1, std::memory_order_relaxed);
-  std::uint64_t version = 0, parentIdentity = 0, parentVersion = 0;
-  using Index = StorageScalar<Entries <= 256 ? 8 : Entries <= 65536 ? 16 : 64>;
-  std::array<Index, Entries> changed{};
-  std::bitset<Entries> dirty{};
-  std::size_t count = 0;
-  void record(std::size_t index) {
-    if (!dirty[index]) {
-      dirty[index] = true;
-      changed[count++] = static_cast<Index>(index);
-    }
-    ++version;
-  }
-};
-template<std::size_t Entries, class IndexedFields, unsigned... FieldWidths>
-struct StorageIndexState<Entries, IndexedFields, false, FieldWidths...> {};
-
 template<std::size_t Entries, class Layout, class IndexedFields, unsigned... FieldWidths>
-class StorageModelWithLayoutImpl : private StorageIndexState<Entries, IndexedFields,
-  storageHasIndices<IndexedFields>(std::make_index_sequence<sizeof...(FieldWidths)>{}), FieldWidths...> {
+class StorageModelWithLayoutImpl {
   static constexpr unsigned Width = (FieldWidths + ... + 0);
   static_assert(Entries > 0 && sizeof...(FieldWidths) > 0,
                 "invalid storage shape");
   static_assert(((FieldWidths > 0) && ...), "invalid field width");
   using Fields = std::index_sequence_for<std::integral_constant<unsigned, FieldWidths>...>;
-  static constexpr bool HasIndices = storageHasIndices<IndexedFields>(Fields{});
-  using Indices = StorageIndexState<Entries, IndexedFields, HasIndices, FieldWidths...>;
-  template<std::size_t Field> static constexpr bool indexed() {
-    constexpr unsigned widths[]{FieldWidths...};
-    return widths[Field] > 1 && widths[Field] <= 64 && IndexedFields::template contains<Field>();
-  }
 public:
   using State = typename Layout::template State<Entries>;
   using Value = StorageValue<Width>;
   using Mask = std::bitset<Entries>;
   static constexpr std::size_t MaskWords = (Entries + 63) / 64;
-  StorageModelWithLayoutImpl() = default;
-  StorageModelWithLayoutImpl(const StorageModelWithLayoutImpl &current) { *this = current; }
-  StorageModelWithLayoutImpl &operator=(const StorageModelWithLayoutImpl &current) {
-    if (this == &current) return *this;
-    if constexpr (HasIndices) {
-      auto &next = static_cast<Indices &>(*this);
-      const auto &source = static_cast<const Indices &>(current);
-      // Consecutive cycle buffers share a known base. Synchronize only entries
-      // changed in the committed version; never copy hash buckets or vectors.
-      if (source.parentIdentity == next.identity && source.parentVersion == next.version) {
-        for (std::size_t i = 0; i < source.count; ++i)
-          synchronize(current, source.changed[i], Fields{});
-      } else {
-        // Independent snapshots/copies may have unrelated histories. Reconcile
-        // the selected columns once; ordinary alternating cycles use the journal.
-        for (std::size_t i = 0; i < Entries; ++i) synchronize(current, i, Fields{});
-      }
-      next.parentIdentity = source.identity;
-      next.parentVersion = source.version;
-      next.count = 0;
-      next.dirty.reset();
-      ++next.version;
-    }
-    state_ = current.state_;
-    return *this;
-  }
   template<std::size_t Field> static constexpr unsigned fieldOffset() {
     constexpr unsigned widths[]{FieldWidths...};
     static_assert(Field < sizeof...(FieldWidths), "invalid column");
@@ -215,20 +110,6 @@ public:
     return index < Entries ? state_.template field<Field>(index) : Result{};
   }
   auto entry(std::size_t index) const { return Layout::unpack(Bits<Width, false>{read(index)}); }
-  /** Keys use the field's unsigned bit representation, including SInt fields.
-    * An out-of-width key cannot match. Queries never scan the entry columns.
-    */
-  template<std::size_t Field> Mask equal(std::uint64_t value) const {
-    constexpr unsigned widths[]{FieldWidths...};
-    static_assert(Field < sizeof...(FieldWidths), "invalid column");
-    if ((value & ~mask(widths[Field])) != 0) return {};
-    if constexpr (widths[Field] == 1)
-      return value ? column<Field>() : ~column<Field>();
-    else {
-      static_assert(indexed<Field>(), "equality column was not declared by a predicate");
-      return std::get<Field>(static_cast<const Indices &>(*this).equalities).equal(value);
-    }
-  }
   template<std::size_t Word> static std::uint64_t maskWord(const Mask &value) {
     static_assert(Word < MaskWords, "invalid mask word");
     if constexpr (Entries <= 64) return value.to_ullong();
@@ -236,15 +117,6 @@ public:
   }
 private:
   State state_{};
-  template<std::size_t... Field>
-  void synchronize(const StorageModelWithLayoutImpl &current, std::size_t index,
-                   std::index_sequence<Field...>) {
-    ([&] {
-      if constexpr (indexed<Field>())
-        std::get<Field>(static_cast<Indices &>(*this).equalities).replace(
-          index, field<Field>(index), current.template field<Field>(index));
-    }(), ...);
-  }
   template<std::size_t... Field>
   Value gather(std::size_t index, std::index_sequence<Field...>) const {
     if constexpr (Width <= 64) return ((field<Field>(index) << fieldOffset<Field>()) | ...);
@@ -267,13 +139,6 @@ private:
       const auto bits = Bits<FieldWidth, false>{value}.template slice<high - Offset - 1, low - Offset>();
       const FieldValue before{field<Field>(index)};
       const FieldValue after = (before & ~selected) | FieldValue{bits}.shift_left(Bits<Width, false>{low - begin});
-      if constexpr (indexed<Field>()) {
-        if (static_cast<bool>(before != after)) {
-          auto &indices = static_cast<Indices &>(*this);
-          std::get<Field>(indices.equalities).replace(index, before.to_uint64(), after.to_uint64());
-          indices.record(index);
-        }
-      }
       if constexpr (widths[Field] <= 64) state_.template set<Field>(index, after.to_uint64());
       else state_.template set<Field>(index, after);
     } else if constexpr (low < high) {
@@ -281,13 +146,6 @@ private:
       auto bits = (value >> (low - Offset)) & mask(high - low);
       const auto before = field<Field>(index);
       const auto after = (before & ~selected) | (bits << (low - begin));
-      if constexpr (indexed<Field>()) {
-        if (before != after) {
-          auto &indices = static_cast<Indices &>(*this);
-          std::get<Field>(indices.equalities).replace(index, before, after);
-          indices.record(index);
-        }
-      }
       state_.template set<Field>(index, after);
     }
   }
