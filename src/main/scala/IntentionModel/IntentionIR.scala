@@ -182,7 +182,7 @@ object IntentionLayout {
 }
 
 /** Stage consumes these exact capture anchors before calling firtool. */
-private[IntentionModel] final case class StorageWiringAnnotation(
+private[IntentionModel] final case class IntentionWiringAnnotation(
   module: String,
   wires: Vector[String],
   instances: Vector[String],
@@ -190,7 +190,7 @@ private[IntentionModel] final case class StorageWiringAnnotation(
   connections: Vector[(ReferenceTarget, ReferenceTarget)]
 ) extends NoTargetAnnotation with Unserializable
 
-private[IntentionModel] final case class StoragePendingIRAnnotation(finish: () => Unit)
+private[IntentionModel] final case class IntentionPendingIRAnnotation(finish: () => Unit)
   extends NoTargetAnnotation with Unserializable
 
 /** Explicit per-elaboration ownership: IDs restart in a new session. */
@@ -221,7 +221,7 @@ final class IntentionIRSession {
   def models: Vector[IntentionIR] = artifacts.toVector
 }
 
-private[IntentionModel] final case class StorageWritePort(
+private[IntentionModel] final case class IntentionWritePort(
   guard: ValueId, index: ValueId, value: ValueId
 )
 
@@ -300,9 +300,9 @@ final class IntentionIRBuilder(
     val op = nextOp
     ops += CamWriteOp(op, ops.size, Operand(guard), function, params.map(Operand), path, Operand(value), source)
   }
-  private[IntentionModel] def writes: Vector[StorageWritePort] = ops.collect {
-    case WriteOp(_, _, guard, index, value, _) => StorageWritePort(guard.value, index.value, value.value)
-    case WriteFieldOp(_, _, guard, index, _, value, _) => StorageWritePort(guard.value, index.value, value.value)
+  private[IntentionModel] def writes: Vector[IntentionWritePort] = ops.collect {
+    case WriteOp(_, _, guard, index, value, _) => IntentionWritePort(guard.value, index.value, value.value)
+    case WriteFieldOp(_, _, guard, index, _, value, _) => IntentionWritePort(guard.value, index.value, value.value)
   }.toVector
   private[IntentionModel] def data(id: ValueId): Data = captured(id.value).data
   private[IntentionModel] def closeCapture(): Unit = { open(); closed = true }
@@ -339,7 +339,7 @@ final class IntentionIRBuilder(
 /** Lift only explicitly annotated capture declarations, preserving guarded connects.
   * This runs on elaborated FIRRTL, before CIRCT; it never recognizes storage patterns.
   */
-class StorageCapturePhase extends Phase {
+class IntentionCapturePhase extends Phase {
   import firrtl.ir.{UIntType => FirrtlUIntType, _}
   import xiangshan.transforms.Helpers._
 
@@ -348,7 +348,7 @@ class StorageCapturePhase extends Phase {
   override def invalidates(a: Phase): Boolean = false
 
   override def transform(annotations: AnnotationSeq): AnnotationSeq = {
-    val wiring = annotations.collect { case a: StorageWiringAnnotation => a }
+    val wiring = annotations.collect { case a: IntentionWiringAnnotation => a }
     if (wiring.isEmpty) return annotations
     val byModule = wiring.groupBy(_.module)
     def expression(target: ReferenceTarget, owner: String): Expression = {
@@ -398,7 +398,7 @@ class StorageCapturePhase extends Phase {
     require(seen.toSet == byModule.keySet, "unresolved storage module anchor")
     annotations.flatMap {
       case _: FirrtlCircuitAnnotation => Seq(updated)
-      case _: StorageWiringAnnotation => Seq.empty
+      case _: IntentionWiringAnnotation => Seq.empty
       case other => Seq(other)
     }
   }

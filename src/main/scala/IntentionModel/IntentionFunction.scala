@@ -68,7 +68,7 @@ private[IntentionModel] class IntentionFunctionModule[T <: Data, R <: Data](
 
 /** Capture is complete before this phase; conversion and sealing happen here. */
 class IntentionFunctionPhase extends Phase {
-  override def prerequisites = Seq(Dependency[StorageCapturePhase])
+  override def prerequisites = Seq(Dependency[IntentionCapturePhase])
   override def optionalPrerequisiteOf = Seq(Dependency[circt.stage.phases.CIRCT])
   override def invalidates(a: Phase): Boolean = false
   override def transform(annotations: firrtl.AnnotationSeq): firrtl.AnnotationSeq = {
@@ -85,7 +85,7 @@ class IntentionFunctionPhase extends Phase {
     }
     annotations.flatMap {
       case _: IntentionFunctionCaptureAnnotation => Seq.empty
-      case pending: StoragePendingIRAnnotation => pending.finish(); Seq.empty
+      case pending: IntentionPendingIRAnnotation => pending.finish(); Seq.empty
       case other => Seq(other)
     }
   }

@@ -7,8 +7,8 @@ private[IntentionModel] final case class IntentionCompiledArtifacts(
   files: Vector[(String, String)]
 )
 
-private[IntentionModel] final case class StorageBridgeABI(
-  name: String, source: String, words: Int, fields: Vector[StorageQueryField]
+private[IntentionModel] final case class IntentionBridge(
+  name: String, source: String, words: Int, fields: Vector[IntentionResultField]
 )
 
 /** Capture validation and requests to the pinned CIRCT Storage compiler. */
@@ -33,12 +33,12 @@ private[IntentionModel] object IntentionFunctionCompiler {
     ujson.read(result.out.text())
   }
 
-  private val bridges = scala.collection.mutable.Map.empty[String, StorageBridgeABI]
-  def bridge(input: ujson.Value): StorageBridgeABI = bridges.synchronized {
+  private val bridges = scala.collection.mutable.Map.empty[String, IntentionBridge]
+  def bridge(input: ujson.Value): IntentionBridge = bridges.synchronized {
     bridges.getOrElseUpdate(ujson.write(input), {
       val result = request("", ujson.Obj("bridge" -> input))
-      StorageBridgeABI(result("name").str, result("source").str, result("words").num.toInt,
-        result("fields").arr.toVector.map(f => StorageQueryField(f("width").num.toInt, f("offset").num.toInt)))
+      IntentionBridge(result("name").str, result("source").str, result("words").num.toInt,
+        result("fields").arr.toVector.map(f => IntentionResultField(f("width").num.toInt, f("offset").num.toInt)))
     })
   }
 
