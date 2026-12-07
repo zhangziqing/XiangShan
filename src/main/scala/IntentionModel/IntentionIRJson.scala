@@ -18,7 +18,17 @@ object IntentionIRJson {
   implicit val fieldRW: ReadWriter[BundleField] = macroRW
   implicit val elementRW: ReadWriter[VecElement] = macroRW
   implicit val stepRW: ReadWriter[FieldStep] = ReadWriter.merge(fieldRW, elementRW)
-  implicit val entryFieldRW: ReadWriter[EntryField] = macroRW
+  // Preserve the existing leaf encoding for typed in-memory fields.
+  implicit val entryFieldRW: ReadWriter[EntryField] =
+    upickle.default.readwriter[ujson.Value].bimap[EntryField](
+      field => ujson.Obj(
+        "path" -> upickle.default.writeJs(field.path), "offset" -> field.offset,
+        "width" -> field.width, "signed" -> field.signed),
+      json => {
+        val width = read[Int](json("width"))
+        val tpe = if (read[Boolean](json("signed"))) SIntType(width) else UIntType(width)
+        EntryField(read[Vector[FieldStep]](json("path")), tpe, read[Int](json("offset")), width)
+      })
   implicit val layoutRW: ReadWriter[EntryLayout] = macroRW
   implicit val signalRW: ReadWriter[SignalRef] = macroRW
   implicit val signalValueRW: ReadWriter[SignalValue] = macroRW

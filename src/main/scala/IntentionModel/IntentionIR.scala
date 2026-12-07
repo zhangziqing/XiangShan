@@ -26,7 +26,9 @@ final case class VecType(size: Int, element: IntentionType) extends IntentionTyp
 sealed trait FieldStep
 final case class BundleField(name: String) extends FieldStep
 final case class VecElement(index: Int) extends FieldStep
-final case class EntryField(path: Vector[FieldStep], offset: Int, width: Int, signed: Boolean)
+final case class EntryField(path: Vector[FieldStep], `type`: IntentionType, offset: Int, width: Int) {
+  def signed: Boolean = `type`.isInstanceOf[SIntType]
+}
 final case class EntryLayout(
   @upickle.implicits.key("shape") `type`: IntentionType,
   @upickle.implicits.key("totalWidth") width: Int,
@@ -124,8 +126,8 @@ object EntryLayout {
 
   def get(shape: IntentionType): EntryLayout = {
     def flatten(tpe: IntentionType, path: Vector[FieldStep], offset: Int): Vector[EntryField] = tpe match {
-      case UIntType(w) => Vector(EntryField(path, offset, w, signed = false))
-      case SIntType(w) => Vector(EntryField(path, offset, w, signed = true))
+      case UIntType(w) => Vector(EntryField(path, UIntType(w), offset, w))
+      case SIntType(w) => Vector(EntryField(path, SIntType(w), offset, w))
       case BundleType(fields) =>
         var next = offset
         fields.flatMap { case (name, child) =>
