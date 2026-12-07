@@ -48,7 +48,7 @@ abstract class Storage[T <: Data](val entries: Int) {
   def update(f: T => T): Unit
 
   /** Transforms only the selected field from its read-only current value.
-    * The D => D contract fixes the read/write range before backend analysis.
+    * The D => D contract fixes the read/write range in the frontend.
     * Other fields retain earlier same-cycle writes; later overlapping writes win.
     * Assignment normalizes the result to the field type, as with writeField.
     */
@@ -61,7 +61,6 @@ abstract class Storage[T <: Data](val entries: Int) {
 
   /** Maps only the selected read-only field, fixing the input range in the frontend.
     * Returns one result per physical entry in index order, without write forwarding.
-    * The narrower input type retains the existing restrictions on callback captures.
     */
   def foreachField[D <: Data, A <: Data](field: FieldOf[T, D], f: D => A): Seq[A]
 }

@@ -58,9 +58,6 @@ sealed trait StorageOp { def id: OpId; def ordinal: Int; def source: SourceLoc }
 final case class ReadOp(
   id: OpId, ordinal: Int, index: Operand, result: ValueId, source: SourceLoc
 ) extends StorageOp
-final case class ReadFieldOp(
-  id: OpId, ordinal: Int, index: Operand, fieldPath: Vector[FieldStep], result: ValueId, source: SourceLoc
-) extends StorageOp
 final case class WriteOp(
   id: OpId, ordinal: Int, guard: Operand, index: Operand, value: Operand, source: SourceLoc
 ) extends StorageOp
@@ -86,15 +83,8 @@ final case class CamWriteOp(
 final case class UpdateOp(
   id: OpId, ordinal: Int, guard: Operand, transform: FunctionId, source: SourceLoc
 ) extends StorageOp
-final case class UpdateFieldOp(
-  id: OpId, ordinal: Int, guard: Operand, fieldPath: Vector[FieldStep], transform: FunctionId, source: SourceLoc
-) extends StorageOp
 final case class ForeachOp(
   id: OpId, ordinal: Int, transform: FunctionId, results: Vector[ValueId], source: SourceLoc
-) extends StorageOp
-final case class ForeachFieldOp(
-  id: OpId, ordinal: Int, fieldPath: Vector[FieldStep], transform: FunctionId,
-  results: Vector[ValueId], source: SourceLoc
 ) extends StorageOp
 
 /** Immutable boundary IR: no Chisel objects, callbacks, or runtime state. */
@@ -113,7 +103,7 @@ final case class StorageIR(
 )
 
 object StorageIR {
-  val CurrentVersion = 7
+  val CurrentVersion = 6
 }
 
 object StorageLayout {
@@ -186,15 +176,6 @@ object StorageLayout {
   def path(steps: Vector[FieldOf.Step]): Vector[FieldStep] = steps.map {
     case FieldOf.Field(name) => BundleField(name)
     case FieldOf.Index(index) => VecElement(index)
-  }
-
-  /** A static member occupies a contiguous range of scalar columns. */
-  private[IntentionModel] def columns(layout: EntryLayout, path: Vector[FieldStep]): (Int, Int) = {
-    require(path.nonEmpty, "field operations must select a member")
-    field(layout, path)
-    val selected = layout.leaves.indices.filter(i => layout.leaves(i).path.startsWith(path))
-    require(selected.nonEmpty, "field has no scalar columns")
-    (selected.head, selected.size)
   }
 
   def mask(width: Int): BigInt = { require(width > 0); (BigInt(1) << width) - 1 }
@@ -276,16 +257,10 @@ final class StorageIRBuilder(
     captured += Captured(value, data, tpe, read)
     value
   }
-  private[IntentionModel] def read(
-    index: ValueId, data: Data, source: SourceLoc, path: Option[Vector[FieldStep]] = None
-  ): Unit = {
+  private[IntentionModel] def read(index: ValueId, data: Data, source: SourceLoc): Unit = {
     val op = nextOp
-    val tpe = path.map(StorageLayout.field(layout, _)._1).getOrElse(layout.shape)
-    val result = capture(data, tpe, Some(op))
-    ops += (path match {
-      case Some(p) => ReadFieldOp(op, ops.size, Operand(index), p, result, source)
-      case None => ReadOp(op, ops.size, Operand(index), result, source)
-    })
+    val result = capture(data, layout.shape, Some(op))
+    ops += ReadOp(op, ops.size, Operand(index), result, source)
   }
   private[IntentionModel] def write(
     guard: ValueId, index: ValueId, value: ValueId, path: Option[Vector[FieldStep]], source: SourceLoc
@@ -297,25 +272,16 @@ final class StorageIRBuilder(
     })
   }
   private[IntentionModel] def operations: Vector[StorageOp] = ops.toVector
-  private[IntentionModel] def update(
-    guard: ValueId, function: FunctionId, source: SourceLoc, path: Option[Vector[FieldStep]] = None
-  ): Unit = {
+  private[IntentionModel] def update(guard: ValueId, function: FunctionId, source: SourceLoc): Unit = {
     val op = nextOp
-    ops += (path match {
-      case Some(p) => UpdateFieldOp(op, ops.size, Operand(guard), p, function, source)
-      case None => UpdateOp(op, ops.size, Operand(guard), function, source)
-    })
+    ops += UpdateOp(op, ops.size, Operand(guard), function, source)
   }
   private[IntentionModel] def foreach(
-    function: FunctionId, results: Vector[Data], tpe: StorageType, source: SourceLoc,
-    path: Option[Vector[FieldStep]] = None
+    function: FunctionId, results: Vector[Data], tpe: StorageType, source: SourceLoc
   ): Unit = {
     val op = nextOp
     val ids = results.map(capture(_, tpe, Some(op)))
-    ops += (path match {
-      case Some(p) => ForeachFieldOp(op, ops.size, p, function, ids, source)
-      case None => ForeachOp(op, ops.size, function, ids, source)
-    })
+    ops += ForeachOp(op, ops.size, function, ids, source)
   }
   private[IntentionModel] def camQuery(
     query: CamQuery, function: FunctionId, params: Vector[ValueId],

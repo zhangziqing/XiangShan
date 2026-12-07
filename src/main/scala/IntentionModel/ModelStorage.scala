@@ -74,39 +74,39 @@ class ModelStorage[T <: Data](
     require(index.getWidth > 0 && index.getWidth <= 64, "ModelStorage index width must be in 1..64")
     capture(index, index.getWidth, UIntType(index.getWidth))
   }
-  private def query[D <: Data](
-    index: UInt, prototype: D, path: Option[Vector[FieldStep]], location: SourceLoc
-  ): D = {
+  private def query(index: UInt, location: SourceLoc): T = {
     context()
     val capturedIndex = address(index)
-    val width = prototype.getWidth
     val value = readBridge match {
       case StorageReadBridgeMode.PerRead =>
-        val bridge = Module(new StorageReadBridge(width, builder.id, builder.nextOp, path.nonEmpty))
+        val bridge = Module(new StorageReadBridge(layout.totalWidth, builder.id, builder.nextOp))
         bridge.io.index := index
         reads += bridge
         bridge.io.value
       case StorageReadBridgeMode.PerStorage =>
-        val result = Wire(UInt(width.W))
+        val result = Wire(UInt(layout.totalWidth.W))
         wires += result
         batchReads += capturedIndex -> result
         result
     }
-    builder.read(capturedIndex, value, location, path)
-    value.asTypeOf(prototype).readOnly
+    builder.read(capturedIndex, value, location)
+    value.asTypeOf(gen).readOnly
   }
   override final def read(index: Int): T = {
     require(index >= 0 && index < entries, "static storage index is out of range")
-    query(index.U, gen, None, source)
+    query(index.U, source)
   }
-  override final def read(index: UInt): T = query(index, gen, None, source)
+  override final def read(index: UInt): T = query(index, source)
 
-  override final def readField[D <: Data](index: Int, field: FieldOf[T, D]): D = {
-    require(index >= 0 && index < entries, "static storage index is out of range")
-    query(index.U, field.select(gen.cloneType), Some(StorageLayout.path(field.path)), source)
-  }
+  // Field APIs are not implemented by this legacy backend.
+  override final def readField[D <: Data](index: Int, field: FieldOf[T, D]): D =
+    throw new UnsupportedOperationException("ModelStorage does not support readField")
   override final def readField[D <: Data](index: UInt, field: FieldOf[T, D]): D =
-    query(index, field.select(gen.cloneType), Some(StorageLayout.path(field.path)), source)
+    throw new UnsupportedOperationException("ModelStorage does not support readField")
+  override final def foreachField[D <: Data, A <: Data](field: FieldOf[T, D], f: D => A): Seq[A] =
+    throw new UnsupportedOperationException("ModelStorage does not support foreachField")
+  override final def updateField[D <: Data](field: FieldOf[T, D], f: D => D): Unit =
+    throw new UnsupportedOperationException("ModelStorage does not support updateField")
 
   private def recordWrite[D <: Data](
     index: UInt, prototype: D, content: D, path: Option[Vector[FieldStep]], location: SourceLoc
@@ -174,15 +174,6 @@ class ModelStorage[T <: Data](
       (entry: T, _: Vector[Data]) => f(entry), Some(() => gen.cloneType), location)
     builder.update(guard, fid, location)
   }
-  override final def updateField[D <: Data](field: FieldOf[T, D], f: D => D): Unit = {
-    context()
-    val location = source
-    val prototype = field.select(gen.cloneType)
-    val guard = capture(when.cond.asUInt, 1, UIntType(1))
-    val (fid, _) = builder.function(() => prototype.cloneType, Vector.empty,
-      (member: D, _: Vector[Data]) => f(member), Some(() => prototype.cloneType), location)
-    builder.update(guard, fid, location, Some(StorageLayout.path(field.path)))
-  }
   override final def foreach[A <: Data](f: T => A): Seq[A] = {
     context()
     val location = source
@@ -191,17 +182,6 @@ class ModelStorage[T <: Data](
     val tpe = StorageLayout.fromData(prototype).shape
     val results = queryFunction(fid, Vector.empty, Vector.fill(entries)(tpe))
     builder.foreach(fid, results.map(x => x: Data), tpe, location)
-    results.map(_.asTypeOf(prototype).readOnly)
-  }
-  override final def foreachField[D <: Data, A <: Data](field: FieldOf[T, D], f: D => A): Seq[A] = {
-    context()
-    val location = source
-    val input = field.select(gen.cloneType)
-    val (fid, prototype) = builder.function(() => input.cloneType, Vector.empty,
-      (member: D, _: Vector[Data]) => f(member), None, location)
-    val tpe = StorageLayout.fromData(prototype).shape
-    val results = queryFunction(fid, Vector.empty, Vector.fill(entries)(tpe))
-    builder.foreach(fid, results.map(x => x: Data), tpe, location, Some(StorageLayout.path(field.path)))
     results.map(_.asTypeOf(prototype).readOnly)
   }
   private def camQuery[P](
@@ -304,7 +284,7 @@ object StorageReadBridgeMode {
 }
 
 /** One pure current-state query per source read, independent of entry count. */
-class StorageReadBridge(width: Int, storageId: StorageId, opId: OpId, field: Boolean = false)
+class StorageReadBridge(width: Int, storageId: StorageId, opId: OpId)
   extends BlackBox with HasBlackBoxInline {
   require(width > 0 && width <= 64, "DPI read width must be in 1..64")
   override def desiredName: String = s"StorageReadBridge_${storageId.value}_${opId.value}"
@@ -313,17 +293,15 @@ class StorageReadBridge(width: Int, storageId: StorageId, opId: OpId, field: Boo
     val index = Input(UInt(64.W))
     val value = Output(UInt(width.W))
   })
-  private val queryName = if (field) StorageDPIEmitter.readFieldName(storageId, opId)
-    else StorageDPIEmitter.readName(storageId)
   setInline(s"$desiredName.sv",
     s"""module $desiredName(
        |  input epoch, input [63:0] index,
        |  output logic [${width - 1}:0] value
        |);
-       |  import "DPI-C" function longint unsigned $queryName(
+       |  import "DPI-C" function longint unsigned ${StorageDPIEmitter.readName(storageId)}(
        |    input longint unsigned index, input bit epoch);
        |  always_comb begin
-       |    value = $width'($queryName(index, epoch));
+       |    value = $width'(${StorageDPIEmitter.readName(storageId)}(index, epoch));
        |  end
        |endmodule
        |""".stripMargin)
@@ -428,7 +406,6 @@ class StorageCycleBridge(
 /** C++ consumes only sealed descriptors; SV/C signatures share this emitter. */
 object StorageDPIEmitter {
   def readName(id: StorageId): String = s"intention_storage_read_${id.value}"
-  def readFieldName(id: StorageId, op: OpId): String = s"intention_storage_read_field_${id.value}_${op.value}"
   def readBatchName(id: StorageId): String = s"intention_storage_read_batch_${id.value}"
   def cycleName(id: StorageId): String = s"intention_storage_cycle_${id.value}"
 
@@ -448,7 +425,6 @@ object StorageDPIEmitter {
   private[IntentionModel] def callbackOperands(operations: Vector[StorageOp]): Vector[(String, ValueId)] =
     operations.flatMap {
       case UpdateOp(id, _, guard, _, _) => Vector(s"function_guard_${id.value}" -> guard.value)
-      case UpdateFieldOp(id, _, guard, _, _, _) => Vector(s"function_guard_${id.value}" -> guard.value)
       case CamWriteOp(id, _, guard, _, params, _, value, _) =>
         Vector(s"function_guard_${id.value}" -> guard.value) ++
           params.zipWithIndex.map { case (p, i) => s"function_parameter_${id.value}_$i" -> p.value } :+
@@ -458,7 +434,6 @@ object StorageDPIEmitter {
 
   private[IntentionModel] def callbackGuards(operations: Vector[StorageOp]): Vector[String] = operations.collect {
     case op: UpdateOp => s"function_guard_${op.id.value}"
-    case op: UpdateFieldOp => s"function_guard_${op.id.value}"
     case op: CamWriteOp => s"function_guard_${op.id.value}"
   }
 
@@ -492,34 +467,18 @@ object StorageDPIEmitter {
          |}""".stripMargin
     }.mkString("\n")
     val readBatches = ordered.flatMap { ir =>
-      val reads = ir.operations.collect {
-        case op: ReadOp => op.index -> None
-        case op: ReadFieldOp => op.index -> Some(op.fieldPath)
-      }
+      val reads = ir.operations.collect { case r: ReadOp => r }
       if (reads.isEmpty) None else {
         val types = ir.values.map(v => v.id -> v.tpe).toMap
-        reads.foreach(r => require(StorageLayout.width(types(r._1.value)) <= 64, "index exceeds 64 bits"))
+        reads.foreach(r => require(StorageLayout.width(types(r.index.value)) <= 64, "index exceeds 64 bits"))
         val args = reads.indices.map(i =>
           s", unsigned long long index_$i, unsigned long long *value_$i").mkString
-        val outputs = reads.zipWithIndex.map { case ((_, path), i) =>
-          val method = path.map { p =>
-            val (first, count) = StorageLayout.columns(ir.entry, p)
-            s"readField<$first, $count>"
-          }.getOrElse("read")
-          s"*value_$i = storage_${ir.id.value}[epoch != 0].$method(index_$i);"
-        }.mkString("\n")
+        val outputs = reads.indices.map(i => s"*value_$i = storage_${ir.id.value}[epoch != 0].read(index_$i);").mkString("\n")
         Some(s"""extern "C" void ${readBatchName(ir.id)}(svBit epoch$args) {
                 |  $outputs
                 |}""".stripMargin)
       }
     }.mkString("\n")
-    val readFieldFunctions = ordered.flatMap { ir => ir.operations.collect {
-      case op: ReadFieldOp =>
-        val (first, count) = StorageLayout.columns(ir.entry, op.fieldPath)
-        s"""extern "C" unsigned long long ${readFieldName(ir.id, op.id)}(unsigned long long index, svBit epoch) {
-           |  return storage_${ir.id.value}[epoch != 0].readField<$first, $count>(index);
-           |}""".stripMargin
-    } }.mkString("\n")
     val cycleFunctions = ordered.map { ir =>
       val specs = writeSpecs(ir)
       val types = ir.values.map(v => v.id -> v.tpe).toMap
@@ -551,10 +510,6 @@ object StorageDPIEmitter {
           val (i, offset, width) = writeIndices(op.id.value)
           Some(s"next.write<$offset, $width>(guard_$i != 0, index_$i, value_$i);")
         case op: UpdateOp => Some(s"next.update(current, function_guard_${op.id.value} != 0, ${StorageFunctionCpp.callable(functions(op.transform))});")
-        case op: UpdateFieldOp =>
-          val (_, offset, width) = StorageLayout.field(ir.entry, op.fieldPath)
-          val callback = StorageFunctionCpp.fieldCallable(op.transform, ir.entry, op.fieldPath)
-          Some(s"next.updateField<$offset, $width>(current, function_guard_${op.id.value} != 0, $callback);")
         case op: CamWriteOp =>
           val (_, offset, width) = op.fieldPath.map(StorageLayout.field(ir.entry, _)).getOrElse((ir.entry.shape, 0, ir.entry.totalWidth))
           val params = op.params.indices.map(i => s", function_parameter_${op.id.value}_$i").mkString
@@ -570,14 +525,13 @@ object StorageDPIEmitter {
          |  $reset
          |}""".stripMargin
     }.mkString("\n")
-    val extraReads = if (readFieldFunctions.isEmpty) "" else s"\n$readFieldFunctions"
     s"""// Generated from storage IR. Do not edit.
        |// Reset levels are sampled on each storage clock's rising edge.
        |#include "storage.hpp"
        |#include "svdpi.h"
        |$functionInclude
        |$storageModels
-       |$readFunctions$extraReads
+       |$readFunctions
        |$readBatches
        |${ordered.map(ir => StorageFunctionQueries.cpp(ir)).mkString("\n")}
        |$cycleFunctions

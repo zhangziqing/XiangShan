@@ -7,10 +7,6 @@ object StorageFunctionCpp {
   private[IntentionModel] def fileName(id: FunctionId): String = s"function_${id.value}.hpp"
   private[IntentionModel] def callable(f: StorageCompiledFunction): String =
     name(f.definition.id) + "_columns{}"
-  private[IntentionModel] def fieldCallable(id: FunctionId, layout: EntryLayout, path: Vector[FieldStep]): String = {
-    val (first, count) = StorageLayout.columns(layout, path)
-    s"intention::StorageFieldFunction<$first, $count, ${name(id)}_columns>{}"
-  }
   private[IntentionModel] def requireSignature(f: StorageFunctionDef): Unit = {
     require(f.id.value >= 0 && f.inputs.nonEmpty, "invalid function identity or signature")
     require(f.module.matches("[A-Za-z_][A-Za-z0-9_]*"), "function module must be a C++ identifier")
