@@ -356,9 +356,6 @@ class StorageCycleBridge(
 
 /** Bind captured source operands and submit sealed descriptors to CIRCT. */
 object StorageDPIEmitter {
-  def readName(id: StorageId): String = s"intention_storage_read_${id.value}"
-  def readBatchName(id: StorageId): String = s"intention_storage_read_batch_${id.value}"
-  def cycleName(id: StorageId): String = s"intention_storage_cycle_${id.value}"
 
   /** Keep the direct DPI argument order and widths identical in SV and C++. */
   private[IntentionModel] def cycleArguments(
@@ -391,10 +388,7 @@ object StorageDPIEmitter {
   }
 
   def cpp(models: Vector[StorageIR]): String =
-    cpp(models, StorageFunctionArtifacts.compile(models))
-
-  private[IntentionModel] def cpp(models: Vector[StorageIR], compiled: StorageCompiledArtifacts): String =
-    compiled.files.toMap.apply("storage_dpi.cpp")
+    StorageFunctionArtifacts.compile(models).files.toMap.apply("storage_dpi.cpp")
 
   def emit(models: Vector[StorageIR], directory: Path): Unit =
     StorageFunctionArtifacts.emit(StorageFunctionArtifacts.compile(models), directory)

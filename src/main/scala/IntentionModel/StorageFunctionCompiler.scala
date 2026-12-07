@@ -11,7 +11,7 @@ private[IntentionModel] final case class StorageBridgeABI(
   name: String, source: String, words: Int, fields: Vector[StorageQueryField]
 )
 
-/** Validate captured functions, then compile them with the pinned CIRCT C++ backend. */
+/** Capture validation and requests to the pinned CIRCT Storage compiler. */
 private[IntentionModel] object StorageFunctionCompiler {
   private lazy val binary: String = {
     val path = sys.env.getOrElse("INTENTION_FUNCTION_FIRTOOL", firtoolresolver.Resolve(

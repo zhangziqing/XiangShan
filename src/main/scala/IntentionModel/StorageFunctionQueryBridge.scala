@@ -7,8 +7,6 @@ import scala.collection.immutable.ListMap
 
 private[IntentionModel] final case class StorageQueryField(width: Int, offset: Int) {
   def end: Int = offset + width
-  def word: Int = offset / 64
-  def shift: Int = offset % 64
 }
 
 private[IntentionModel] class StorageFunctionQueryIO(
