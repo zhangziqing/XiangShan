@@ -14,7 +14,7 @@ import java.nio.file.{Files, Path, Paths, StandardCopyOption}
 import scala.collection.immutable.ListMap
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
-import utils.QueueModel.{FieldOf, IntentionCallback, Storage}
+import utils.QueueModel.{FieldOf, IntentionCallback, Storage, StorageFunctionCapture}
 
 /** Software implementation selected by the generation scope for Storage calls.
   * Bool and AsyncReset inputs are both sampled at the storage clock's rising edge.
@@ -155,22 +155,31 @@ class ModelStorage[T <: Data](
     params.zipWithIndex.foreach { case (value, i) => connections += bridge.io.parameter(i) -> builder.data(value) }
     types.indices.map(bridge.io.value).toVector
   }
-  override final def update(f: T => T): Unit = {
+  private def capturedFunction[R <: Data](
+    captured: StorageFunctionCapture[T, R], normalize: Option[() => R], location: SourceLoc
+  ): (FunctionId, Vector[ValueId], R) = {
+    val (fid, prototype) = builder.function(() => gen.cloneType,
+      captured.inputs.map(data => () => data.cloneType), captured.body, normalize, location)
+    val params = captured.inputs.map { data =>
+      val layout = StorageLayout.fromData(data)
+      capture(data.asUInt, layout.totalWidth, layout.shape)
+    }
+    (fid, params, prototype)
+  }
+  override final def updateCaptured(f: T => T, captured: => StorageFunctionCapture[T, T]): Unit = {
     context()
     val location = source
     val guard = capture(when.cond.asUInt, 1, UIntType(1))
-    val (fid, _) = builder.function(() => gen.cloneType, Vector.empty,
-      (entry: T, _: Vector[Data]) => f(entry), Some(() => gen.cloneType), location)
-    builder.update(guard, fid, location)
+    val (fid, params, _) = capturedFunction(captured, Some(() => gen.cloneType), location)
+    builder.update(guard, fid, params, location)
   }
-  override final def foreach[A <: Data](f: T => A): Seq[A] = {
+  override final def foreachCaptured[A <: Data](f: T => A, captured: => StorageFunctionCapture[T, A]): Seq[A] = {
     context()
     val location = source
-    val (fid, prototype) = builder.function(() => gen.cloneType, Vector.empty,
-      (entry: T, _: Vector[Data]) => f(entry), None, location)
+    val (fid, params, prototype) = capturedFunction(captured, None, location)
     val tpe = StorageLayout.fromData(prototype).shape
-    val results = queryFunction(fid, Vector.empty, Vector.fill(entries)(tpe))
-    builder.foreach(fid, results.map(x => x: Data), tpe, location)
+    val results = queryFunction(fid, params, Vector.fill(entries)(tpe))
+    builder.foreach(fid, params, results.map(x => x: Data), tpe, location)
     results.map(_.asTypeOf(prototype).readOnly)
   }
   private def camQuery[P](
@@ -424,7 +433,9 @@ object StorageDPIEmitter {
 
   private[IntentionModel] def callbackOperands(operations: Vector[StorageOp]): Vector[(String, ValueId)] =
     operations.flatMap {
-      case UpdateOp(id, _, guard, _, _) => Vector(s"function_guard_${id.value}" -> guard.value)
+      case UpdateOp(id, _, guard, _, params, _) =>
+        Vector(s"function_guard_${id.value}" -> guard.value) ++
+          params.zipWithIndex.map { case (p, i) => s"function_parameter_${id.value}_$i" -> p.value }
       case CamWriteOp(id, _, guard, _, params, _, value, _) =>
         Vector(s"function_guard_${id.value}" -> guard.value) ++
           params.zipWithIndex.map { case (p, i) => s"function_parameter_${id.value}_$i" -> p.value } :+
@@ -526,7 +537,10 @@ object StorageDPIEmitter {
         case op if writeIndices.contains(op.id.value) =>
           val (i, offset, width) = writeIndices(op.id.value)
           Some(s"next.write<$offset, $width>(guard_$i != 0, index_$i, value_$i);")
-        case op: UpdateOp => Some(s"next.update(current, function_guard_${op.id.value} != 0, ${StorageFunctionCpp.callable(functions(op.transform))});")
+        case op: UpdateOp =>
+          val params = op.params.indices.map(i => s", function_parameter_${op.id.value}_$i").mkString
+          val name = StorageFunctionCpp.callable(functions(op.transform))
+          Some(s"next.update(current, function_guard_${op.id.value} != 0, $name$params);")
         case op: CamWriteOp =>
           val (_, offset, width) = op.fieldPath.map(StorageLayout.field(ir.entry, _)).getOrElse((ir.entry.shape, 0, ir.entry.totalWidth))
           val params = op.params.indices.map(i => s", function_parameter_${op.id.value}_$i").mkString

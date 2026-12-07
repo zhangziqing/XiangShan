@@ -81,10 +81,10 @@ final case class CamWriteOp(
   params: Vector[Operand], fieldPath: Option[Vector[FieldStep]], value: Operand, source: SourceLoc
 ) extends StorageOp
 final case class UpdateOp(
-  id: OpId, ordinal: Int, guard: Operand, transform: FunctionId, source: SourceLoc
+  id: OpId, ordinal: Int, guard: Operand, transform: FunctionId, params: Vector[Operand], source: SourceLoc
 ) extends StorageOp
 final case class ForeachOp(
-  id: OpId, ordinal: Int, transform: FunctionId, results: Vector[ValueId], source: SourceLoc
+  id: OpId, ordinal: Int, transform: FunctionId, params: Vector[Operand], results: Vector[ValueId], source: SourceLoc
 ) extends StorageOp
 
 /** Immutable boundary IR: no Chisel objects, callbacks, or runtime state. */
@@ -103,7 +103,7 @@ final case class StorageIR(
 )
 
 object StorageIR {
-  val CurrentVersion = 6
+  val CurrentVersion = 7
 }
 
 object StorageLayout {
@@ -272,16 +272,18 @@ final class StorageIRBuilder(
     })
   }
   private[IntentionModel] def operations: Vector[StorageOp] = ops.toVector
-  private[IntentionModel] def update(guard: ValueId, function: FunctionId, source: SourceLoc): Unit = {
+  private[IntentionModel] def update(
+    guard: ValueId, function: FunctionId, params: Vector[ValueId], source: SourceLoc
+  ): Unit = {
     val op = nextOp
-    ops += UpdateOp(op, ops.size, Operand(guard), function, source)
+    ops += UpdateOp(op, ops.size, Operand(guard), function, params.map(Operand), source)
   }
   private[IntentionModel] def foreach(
-    function: FunctionId, results: Vector[Data], tpe: StorageType, source: SourceLoc
+    function: FunctionId, params: Vector[ValueId], results: Vector[Data], tpe: StorageType, source: SourceLoc
   ): Unit = {
     val op = nextOp
     val ids = results.map(capture(_, tpe, Some(op)))
-    ops += ForeachOp(op, ops.size, function, ids, source)
+    ops += ForeachOp(op, ops.size, function, params.map(Operand), ids, source)
   }
   private[IntentionModel] def camQuery(
     query: CamQuery, function: FunctionId, params: Vector[ValueId],

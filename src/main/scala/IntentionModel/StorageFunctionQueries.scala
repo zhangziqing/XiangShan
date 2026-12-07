@@ -4,7 +4,7 @@ package IntentionModel
 object StorageFunctionQueries {
   def name(storage: StorageId, op: OpId): String = s"intention_storage_query_${storage.value}_${op.value}"
   private[IntentionModel] def cpp(ir: StorageIR): String = ir.operations.collect {
-    case op: ForeachOp => emit(ir, op.id, op.transform, Vector.empty, op.results, None)
+    case op: ForeachOp => emit(ir, op.id, op.transform, op.params, op.results, None)
     case op: CamQueryOp => emit(ir, op.id, op.predicate, op.params, op.results, Some(op.query))
   }.mkString("\n")
   private def emit(

@@ -158,10 +158,11 @@ object StorageIRJson {
           }
         case CamWriteOp(_, _, g, p, params, path, v, _) =>
           guard(g); require(function(p, params).output.shape == UIntType(1)); require(operand(v) == field(path))
-        case UpdateOp(_, _, g, transform, _) => guard(g); require(function(transform, Vector.empty).output.shape == ir.entry.shape)
-        case ForeachOp(id, _, transform, rs, _) =>
+        case UpdateOp(_, _, g, transform, params, _) =>
+          guard(g); require(function(transform, params).output.shape == ir.entry.shape)
+        case ForeachOp(id, _, transform, params, rs, _) =>
           require(rs.size == ir.entries)
-          val output = function(transform, Vector.empty).output.shape
+          val output = function(transform, params).output.shape
           rs.foreach(result(id, _, output))
       }
     }
