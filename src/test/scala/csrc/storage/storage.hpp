@@ -10,6 +10,24 @@
 #include <utility>
 
 namespace intention {
+/** Remap a field-local callback's scalar columns without exposing other members. */
+template<std::size_t First, std::size_t Count, class Columns> struct StorageFieldView {
+  const Columns &columns;
+  template<std::size_t Field> std::uint64_t field(std::size_t index) const {
+    static_assert(Field < Count, "field callback accesses an unrelated member");
+    return columns.template field<First + Field>(index);
+  }
+  std::uint64_t read(std::uint64_t index) const {
+    return columns.template readField<First, Count>(index);
+  }
+};
+template<std::size_t First, std::size_t Count, class Function> struct StorageFieldFunction {
+  template<class Columns>
+  std::uint64_t operator()(const Columns &columns, std::size_t index) const {
+    return Function{}(StorageFieldView<First, Count, Columns>{columns}, index);
+  }
+};
+
 template<class, class Predicate, class State, class... Parameters>
 struct StorageHasCandidates : std::false_type {};
 template<class Predicate, class State, class... Parameters>
@@ -66,6 +84,10 @@ private:
   std::uint64_t gather(std::size_t index, std::index_sequence<Field...>) const {
     return ((field<Field>(index) << fieldOffset<Field>()) | ...);
   }
+  template<std::size_t First, std::size_t... Field>
+  std::uint64_t gatherField(std::uint64_t index, std::index_sequence<Field...>) const {
+    return ((field<First + Field>(index) << (fieldOffset<First + Field>() - fieldOffset<First>())) | ...);
+  }
   template<unsigned Offset, unsigned FieldWidth, std::size_t Field>
   void scatter(std::size_t index, std::uint64_t value) {
     constexpr unsigned widths[]{FieldWidths...};
@@ -106,6 +128,11 @@ private:
 public:
   std::uint64_t read(std::uint64_t index) const {
     return gather(index, Fields{});
+  }
+  template<std::size_t First, std::size_t Count>
+  std::uint64_t readField(std::uint64_t index) const {
+    static_assert(Count > 0 && First + Count <= sizeof...(FieldWidths), "invalid storage field");
+    return gatherField<First>(index, std::make_index_sequence<Count>{});
   }
   template<class Function, class Consumer, class... Parameters>
   void foreachInto(Function function, Consumer consume, Parameters... parameters) const {
@@ -172,6 +199,12 @@ public:
   void update(const StorageModel &current, bool enabled, Function function) {
     if (!enabled) return;
     for (std::size_t i = 0; i < Entries; ++i) write<0, Width>(true, i, current.invoke(function, i));
+  }
+  template<unsigned Offset, unsigned FieldWidth, class Function>
+  void updateField(const StorageModel &current, bool enabled, Function function) {
+    if (!enabled) return;
+    for (std::size_t i = 0; i < Entries; ++i)
+      write<Offset, FieldWidth>(true, i, current.invoke(function, i));
   }
   template<class Predicate, class... Parameters>
   bool camAny(Predicate predicate, Parameters... parameters) const {

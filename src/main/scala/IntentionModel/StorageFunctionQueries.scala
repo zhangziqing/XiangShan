@@ -5,11 +5,12 @@ object StorageFunctionQueries {
   def name(storage: StorageId, op: OpId): String = s"intention_storage_query_${storage.value}_${op.value}"
   private[IntentionModel] def cpp(ir: StorageIR): String = ir.operations.collect {
     case op: ForeachOp => emit(ir, op.id, op.transform, Vector.empty, op.results, None)
+    case op: ForeachFieldOp => emit(ir, op.id, op.transform, Vector.empty, op.results, None, Some(op.fieldPath))
     case op: CamQueryOp => emit(ir, op.id, op.predicate, op.params, op.results, Some(op.query))
   }.mkString("\n")
   private def emit(
     ir: StorageIR, op: OpId, function: FunctionId, params: Vector[Operand],
-    results: Vector[ValueId], query: Option[CamQuery]
+    results: Vector[ValueId], query: Option[CamQuery], field: Option[Vector[FieldStep]] = None
   ): String = {
     val types = ir.values.map(v => v.id -> v.tpe).toMap
     val widths = results.map(r => StorageLayout.width(types(r)))
@@ -18,7 +19,8 @@ object StorageFunctionQueries {
       (0 until packing.words).map(i => s", unsigned long long *word_$i").mkString
     val values = Map(
       "storage" -> s"storage_${ir.id.value}[epoch != 0]",
-      "callback" -> (StorageFunctionCpp.name(function) + "_columns{}"),
+      "callback" -> field.map(StorageFunctionCpp.fieldCallable(function, ir.entry, _))
+        .getOrElse(StorageFunctionCpp.name(function) + "_columns{}"),
       "parameters" -> params.indices.map(i => s", parameter_$i").mkString,
       "width" -> widths.head.toString,
       "clear" -> (0 until packing.words).map(i => s"*word_$i = 0;").mkString("\n"),

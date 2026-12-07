@@ -10,6 +10,11 @@ import scala.util.DynamicVariable
 abstract class Storage[T <: Data](val entries: Int) {
   def read(index: Int): T
   def read(index: UInt): T
+
+  /** Reads one validated static member path with the same index rules as read. */
+  def readField[D <: Data](index: Int, field: FieldOf[T, D]): D
+  def readField[D <: Data](index: UInt, field: FieldOf[T, D]): D
+
   def write(index: UInt, content: T): Unit
   /** Writes one validated static member path of the addressed entry. */
   def writeField[D <: Data](index: UInt, field: FieldOf[T, D], content: D): Unit
@@ -42,10 +47,23 @@ abstract class Storage[T <: Data](val entries: Int) {
 
   def update(f: T => T): Unit
 
+  /** Transforms only the selected field from its read-only current value.
+    * The D => D contract fixes the read/write range before backend analysis.
+    * Other fields retain earlier same-cycle writes; later overlapping writes win.
+    * Assignment normalizes the result to the field type, as with writeField.
+    */
+  def updateField[D <: Data](field: FieldOf[T, D], f: D => D): Unit
+
   /** Maps each read-only current entry to one result in physical index order.
     * The result has `entries` elements; pending writes are not forwarded.
     */
   def foreach[A <: Data](f: T => A): Seq[A]
+
+  /** Maps only the selected read-only field, fixing the input range in the frontend.
+    * Returns one result per physical entry in index order, without write forwarding.
+    * The narrower input type retains the existing restrictions on callback captures.
+    */
+  def foreachField[D <: Data, A <: Data](field: FieldOf[T, D], f: D => A): Seq[A]
 }
 
 /** Module-body completion callbacks for intention capture, preserving reset inference. */
@@ -107,6 +125,16 @@ class RegStorage[T <: Data](
     for (slot <- 0 until entries) {
       when(index === slot.U) { contents(slot) := content }
     }
+
+  override final def readField[D <: Data](index: Int, field: FieldOf[T, D]): D =
+    field.select(read(index))
+
+  override final def readField[D <: Data](index: UInt, field: FieldOf[T, D]): D = {
+    val selected = (0 until entries).map(slot => index === slot.U)
+    val values = contents.toSeq.map(entry => field.select(entry))
+    Mux(selected.reduce(_ || _), Mux1H(selected, values),
+      0.U.asTypeOf(field.select(gen.cloneType))).readOnly
+  }
 
   override final def writeField[D <: Data](
     index: UInt,
@@ -180,6 +208,15 @@ class RegStorage[T <: Data](
   override final def update(f: T => T): Unit =
     contents.foreach(entry => entry := f(entry.readOnly))
 
+  override final def updateField[D <: Data](field: FieldOf[T, D], f: D => D): Unit =
+    contents.foreach { entry =>
+      val member = field.select(entry)
+      member := f(member.readOnly)
+    }
+
   override final def foreach[A <: Data](f: T => A): Seq[A] =
     contents.toSeq.map(entry => f(entry.readOnly))
+
+  override final def foreachField[D <: Data, A <: Data](field: FieldOf[T, D], f: D => A): Seq[A] =
+    contents.toSeq.map(entry => f(field.select(entry).readOnly))
 }
