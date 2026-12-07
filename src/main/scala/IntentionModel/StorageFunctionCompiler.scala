@@ -11,6 +11,10 @@ private[IntentionModel] final case class StorageCompiledArtifacts(
   functions: Vector[StorageCompiledFunction], layouts: Vector[StorageCompiledLayout]
 )
 
+private[IntentionModel] final case class StorageBridgeABI(
+  name: String, source: String, words: Int, fields: Vector[StorageQueryField]
+)
+
 /** Validate captured functions, then compile them with the pinned CIRCT C++ backend. */
 private[IntentionModel] object StorageFunctionCompiler {
   private lazy val binary: String = {
@@ -22,6 +26,22 @@ private[IntentionModel] object StorageFunctionCompiler {
     require(version.linesIterator.exists(_.matches("CIRCT firtool-1\\.62\\.1(?:[-+ ].*)?")),
       s"Storage functions require the CIRCT firtool-1.62.1 C++ backend: $path\n$version")
     path
+  }
+
+  private[IntentionModel] def request(mode: String, input: ujson.Value): ujson.Value = {
+    val result = os.proc(binary, "--emit-cpp", s"--cpp-storage$mode", "--disable-all-randomization")
+      .call(stdin = ujson.write(input), stderr = os.Pipe, check = false)
+    require(result.exitCode == 0, s"CIRCT Storage compilation failed:\n${result.err.text()}")
+    ujson.read(result.out.text())
+  }
+
+  private val bridges = scala.collection.mutable.Map.empty[String, StorageBridgeABI]
+  def bridge(input: ujson.Value): StorageBridgeABI = bridges.synchronized {
+    bridges.getOrElseUpdate(ujson.write(input), {
+      val result = request("-abi", input)
+      StorageBridgeABI(result("name").str, result("source").str, result("words").num.toInt,
+        result("fields").arr.toVector.map(f => StorageQueryField(f("width").num.toInt, f("offset").num.toInt)))
+    })
   }
 
   /** Compile the contract once. Filtering and scan fallback stay in generated C++. */

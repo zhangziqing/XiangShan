@@ -13,7 +13,9 @@ object StorageFunctionQueries {
   ): String = {
     val types = ir.values.map(v => v.id -> v.tpe).toMap
     val widths = results.map(r => StorageLayout.width(types(r)))
-    val packing = StorageQueryPacking(widths)
+    val packing = StorageFunctionCompiler.bridge(ujson.Obj(
+      "kind" -> "query", "storage" -> ir.id.value, "op" -> op.value,
+      "function" -> function.value, "results" -> ujson.Arr.from(widths)))
     val parameterWidths = params.zipWithIndex.map { case (p, i) => s"parameter_$i" -> StorageLayout.width(types(p.value)) }
     val arguments = StorageWordPacking.cppArguments(parameterWidths) +
       (0 until packing.words).map(i => s", unsigned long long *word_$i").mkString

@@ -285,38 +285,15 @@ object StorageReadBridgeMode {
 class StorageReadBridge(width: Int, storageId: StorageId, opId: OpId)
   extends BlackBox with HasBlackBoxInline {
   require(width > 0, "DPI read width must be positive")
-  override def desiredName: String = s"StorageReadBridge_${storageId.value}_${opId.value}"
+  private val abi = StorageFunctionCompiler.bridge(ujson.Obj(
+    "kind" -> "read", "storage" -> storageId.value, "op" -> opId.value, "width" -> width))
+  override def desiredName: String = abi.name
   val io = IO(new Bundle {
     val epoch = Input(Bool())
     val index = Input(UInt(64.W))
     val value = Output(UInt(width.W))
   })
-  if (width <= 64) setInline(s"$desiredName.sv",
-    s"""module $desiredName(
-       |  input epoch, input [63:0] index,
-       |  output logic [${width - 1}:0] value
-       |);
-       |  import "DPI-C" function longint unsigned ${StorageDPIEmitter.readName(storageId)}(
-       |    input longint unsigned index, input bit epoch);
-       |  always_comb begin
-       |    value = $width'(${StorageDPIEmitter.readName(storageId)}(index, epoch));
-       |  end
-       |endmodule
-       |""".stripMargin)
-  else {
-    val words = (0 until StorageWordPacking.words(width)).map(i => s"bits_$i")
-    val outputs = words.map(n => s", output longint unsigned $n").mkString
-    val locals = words.map(n => s"longint unsigned $n;").mkString("\n")
-    setInline(s"$desiredName.sv", s"""module $desiredName(input epoch, input [63:0] index, output logic [${width - 1}:0] value);
-      |  import "DPI-C" function void ${StorageDPIEmitter.readName(storageId)}(input longint unsigned index, input bit epoch$outputs);
-      |  $locals
-      |  always_comb begin
-      |    ${StorageDPIEmitter.readName(storageId)}(index, epoch, ${words.mkString(", ")});
-      |    value = {${words.reverse.mkString(", ")}};
-      |  end
-      |endmodule
-      |""".stripMargin)
-  }
+  setInline(s"$desiredName.sv", abi.source)
 }
 
 private[IntentionModel] class StorageReadBatchIO(width: Int, count: Int) extends Record {
@@ -333,27 +310,11 @@ private[IntentionModel] class StorageReadBatchBridge(width: Int, storageId: Stor
   extends BlackBox with HasBlackBoxInline {
   require(width > 0, "DPI read width must be positive")
   require(count > 0, "A batch read bridge requires at least one read")
-  override def desiredName: String = s"StorageReadBatchBridge_${storageId.value}"
+  private val abi = StorageFunctionCompiler.bridge(ujson.Obj(
+    "kind" -> "batch", "storage" -> storageId.value, "width" -> width, "count" -> count))
+  override def desiredName: String = abi.name
   val io = IO(new StorageReadBatchIO(width, count))
-  private val ports = (0 until count).map(i =>
-    s", input [63:0] index_$i, output logic [${width - 1}:0] value_$i").mkString
-  private def bits(i: Int): Vector[String] = if (width <= 64) Vector(s"bits_$i")
-    else Vector.tabulate(StorageWordPacking.words(width))(j => s"bits_${i}_word_$j")
-  private val args = (0 until count).map(i =>
-    s", input longint unsigned index_$i" + bits(i).map(n => s", output longint unsigned $n").mkString).mkString
-  private val words = (0 until count).flatMap(bits).map(n => s"longint unsigned $n;").mkString("\n")
-  private val inputs = (0 until count).map(i => s", index_$i, ${bits(i).mkString(", ")}").mkString
-  private val outputs = (0 until count).map(i => s"value_$i = {${bits(i).reverse.mkString(", ")}};").mkString("\n")
-  setInline(s"$desiredName.sv",
-    s"""module $desiredName(input epoch$ports);
-       |  import "DPI-C" function void ${StorageDPIEmitter.readBatchName(storageId)}(input bit epoch$args);
-       |  $words
-       |  always_comb begin
-       |    ${StorageDPIEmitter.readBatchName(storageId)}(epoch$inputs);
-       |    $outputs
-       |  end
-       |endmodule
-       |""".stripMargin)
+  setInline(s"$desiredName.sv", abi.source)
 }
 
 class StorageCycleIO(widths: Vector[(Int, Int)], extras: Vector[(String, Int)] = Vector.empty) extends Record {
@@ -381,35 +342,16 @@ class StorageCycleBridge(
   extras: Vector[(String, Int)] = Vector.empty, extraGuards: Vector[String] = Vector.empty
 )
   extends BlackBox with HasBlackBoxInline {
-  override def desiredName: String = s"StorageCycleBridge_${storageId.value}"
-  val io = IO(new StorageCycleIO(widths, extras))
   private val arguments = StorageDPIEmitter.cycleArguments(widths, extras)
-  private val args = StorageWordPacking.svArguments(arguments)
-  private val inputs = StorageWordPacking.svValues(arguments)
-  private val active = {
-    val events = (if (initialized) Seq("reset") else Seq.empty) ++ widths.indices.map(i => s"guard_$i") ++ extraGuards
-    if (events.isEmpty) "1'b0" else events.mkString(" || ")
-  }
-  private val svPorts = arguments.tail.map { case (name, width) =>
-    if (width == 1) s", input $name" else s", input [${width - 1}:0] $name"
-  }.mkString
-  setInline(s"$desiredName.sv",
-    s"""module $desiredName(
-       |  input clock, input reset,
-       |  output bit epoch$svPorts
-       |);
-       |  import "DPI-C" function void ${StorageDPIEmitter.cycleName(storageId)}(input bit epoch$args);
-       |  initial begin
-       |    epoch = 0;
-       |  end
-       |  always @(posedge clock) begin
-       |    if ($active) begin
-       |      ${StorageDPIEmitter.cycleName(storageId)}(epoch$inputs);
-       |      epoch <= ~epoch;
-       |    end
-       |  end
-       |endmodule
-       |""".stripMargin)
+  private val guards = (if (initialized) Vector("reset") else Vector.empty) ++
+    widths.indices.map(i => s"guard_$i") ++ extraGuards
+  private val abi = StorageFunctionCompiler.bridge(ujson.Obj(
+    "kind" -> "cycle", "storage" -> storageId.value,
+    "ports" -> ujson.Arr.from(arguments.map { case (name, width) => ujson.Obj("name" -> name, "width" -> width) }),
+    "guards" -> ujson.Arr.from(guards)))
+  override def desiredName: String = abi.name
+  val io = IO(new StorageCycleIO(widths, extras))
+  setInline(s"$desiredName.sv", abi.source)
 }
 
 /** C++ consumes only sealed descriptors; SV/C signatures share this emitter. */
