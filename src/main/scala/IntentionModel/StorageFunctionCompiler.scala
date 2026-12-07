@@ -8,7 +8,7 @@ private[IntentionModel] final case class StorageCompiledFunction(
 )
 private[IntentionModel] final case class StorageCompiledLayout(id: StorageId, context: String, source: String)
 private[IntentionModel] final case class StorageCompiledArtifacts(
-  functions: Vector[StorageCompiledFunction], layouts: Vector[StorageCompiledLayout]
+  files: Vector[(String, String)]
 )
 
 private[IntentionModel] final case class StorageBridgeABI(
@@ -29,8 +29,10 @@ private[IntentionModel] object StorageFunctionCompiler {
   }
 
   private[IntentionModel] def request(mode: String, input: ujson.Value): ujson.Value = {
-    val result = os.proc(binary, "--emit-cpp", s"--cpp-storage$mode", "--disable-all-randomization")
-      .call(stdin = ujson.write(input), stderr = os.Pipe, check = false)
+    val options = if (mode.isEmpty && sys.env.get("INTENTION_STORAGE_BITMAPS").contains("0"))
+      Vector("--cpp-disable-filter") else Vector.empty
+    val command = Vector(binary, "--emit-cpp", s"--cpp-storage$mode", "--disable-all-randomization") ++ options
+    val result = os.proc(command).call(stdin = ujson.write(input), stderr = os.Pipe, check = false)
     require(result.exitCode == 0, s"CIRCT Storage compilation failed:\n${result.err.text()}")
     ujson.read(result.out.text())
   }

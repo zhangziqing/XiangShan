@@ -10,7 +10,7 @@ import circt.stage.FirtoolOption
 import firrtl.annotations.{Annotation, NoTargetAnnotation}
 import firrtl.options.{HasShellOptions, ShellOption, Unserializable}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Path, Paths, StandardCopyOption}
+import java.nio.file.{Files, Path, Paths}
 import scala.collection.immutable.ListMap
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
@@ -354,7 +354,7 @@ class StorageCycleBridge(
   setInline(s"$desiredName.sv", abi.source)
 }
 
-/** C++ consumes only sealed descriptors; SV/C signatures share this emitter. */
+/** Bind captured source operands and submit sealed descriptors to CIRCT. */
 object StorageDPIEmitter {
   def readName(id: StorageId): String = s"intention_storage_read_${id.value}"
   def readBatchName(id: StorageId): String = s"intention_storage_read_batch_${id.value}"
@@ -390,158 +390,14 @@ object StorageDPIEmitter {
     case op: CamWriteOp => s"function_guard_${op.id.value}"
   }
 
-  def writeSpecs(ir: StorageIR): Vector[(Int, Int, Int)] = ir.operations.collect {
-    case WriteOp(id, _, _, _, _, _) => (id.value, 0, ir.entry.totalWidth)
-    case WriteFieldOp(id, _, _, _, path, _, _) =>
-      val (_, offset, width) = StorageLayout.field(ir.entry, path)
-      (id.value, offset, width)
-  }
-
-  def cpp(models: Vector[StorageIR]): String = {
+  def cpp(models: Vector[StorageIR]): String =
     cpp(models, StorageFunctionArtifacts.compile(models))
-  }
 
-  private[IntentionModel] def cpp(models: Vector[StorageIR], compiled: StorageCompiledArtifacts): String = {
-    require(models.map(_.id).distinct.size == models.size, "duplicate storage ID in executable")
-    val ordered = models.sortBy(_.id.value)
-    val functions = compiled.functions.map(c => c.definition.id -> c).toMap
-    val functionInclude = if (compiled.functions.nonEmpty) "#include \"storage_functions.hpp\"" else ""
-    val layoutIncludes = ordered.map(ir => s"#include \"${StorageLayoutContext.header(ir.id)}\"").mkString("\n")
-    val storageModels = ordered.map { ir =>
-      require(ir.reset.synchronous && ir.reset.activeHigh, "DPI requires clock-sampled active-high reset semantics")
-      val predicates = ir.operations.collect {
-        case op: CamQueryOp => op.predicate
-        case op: CamWriteOp => op.predicate
-      }.distinct.map(id => s"${StorageFunctionCpp.name(id)}_columns")
-      val fields = s"intention::StorageIndexedFieldSet<${predicates.mkString(", ")}>"
-      val model = s"intention::StorageModelWithLayout<${ir.entries}, layout_${StorageLayoutContext.name(ir.id)}, $fields>"
-      s"""using Model_${ir.id.value} = $model;
-         |static std::array<Model_${ir.id.value}, 2> storage_${ir.id.value};""".stripMargin
-    }.mkString("\n")
-    val readFunctions = ordered.filter(_.operations.exists(_.isInstanceOf[ReadOp])).map { ir =>
-      if (ir.entry.totalWidth <= 64) s"""extern "C" unsigned long long ${readName(ir.id)}(unsigned long long index, svBit epoch) {
-         |  return storage_${ir.id.value}[epoch != 0].read(index);
-         |}""".stripMargin
-      else {
-        val args = (0 until StorageWordPacking.words(ir.entry.totalWidth)).map(i => s", unsigned long long *word_$i").mkString
-        val outputs = (0 until StorageWordPacking.words(ir.entry.totalWidth)).map(i => s"*word_$i = value.word($i);").mkString("\n")
-        s"""extern "C" void ${readName(ir.id)}(unsigned long long index, svBit epoch$args) {
-           |  const auto value = storage_${ir.id.value}[epoch != 0].read(index);
-           |  $outputs
-           |}""".stripMargin
-      }
-    }.mkString("\n")
-    val readBatches = ordered.flatMap { ir =>
-      val reads = ir.operations.collect { case r: ReadOp => r }
-      if (reads.isEmpty) None else {
-        val types = ir.values.map(v => v.id -> v.tpe).toMap
-        reads.foreach(r => require(StorageLayout.width(types(r.index.value)) <= 64, "index exceeds 64 bits"))
-        def names(i: Int): Vector[String] = if (ir.entry.totalWidth <= 64) Vector(s"value_$i")
-          else Vector.tabulate(StorageWordPacking.words(ir.entry.totalWidth))(j => s"value_${i}_word_$j")
-        val args = reads.indices.map(i => s", unsigned long long index_$i" +
-          names(i).map(n => s", unsigned long long *$n").mkString).mkString
-        val outputs = reads.indices.map { i =>
-          if (ir.entry.totalWidth <= 64) s"*value_$i = storage_${ir.id.value}[epoch != 0].read(index_$i);"
-          else s"const auto value_$i = storage_${ir.id.value}[epoch != 0].read(index_$i);\n" +
-            names(i).zipWithIndex.map { case (n, j) => s"*$n = value_$i.word($j);" }.mkString("\n")
-        }.mkString("\n")
-        Some(s"""extern "C" void ${readBatchName(ir.id)}(svBit epoch$args) {
-                |  $outputs
-                |}""".stripMargin)
-      }
-    }.mkString("\n")
-    val cycleFunctions = ordered.map { ir =>
-      val specs = writeSpecs(ir)
-      val types = ir.values.map(v => v.id -> v.tpe).toMap
-      def width(id: ValueId): Int = StorageLayout.width(types(id))
-      val writeWidths = ir.operations.collect {
-        case WriteOp(_, _, _, index, value, _) => width(index.value) -> width(value.value)
-        case WriteFieldOp(_, _, _, index, _, value, _) => width(index.value) -> width(value.value)
-      }
-      val extras = callbackOperands(ir.operations).map { case (name, value) => name -> width(value) }
-      val arguments = cycleArguments(writeWidths, extras)
-      val args = StorageWordPacking.cppArguments(arguments)
-      val aliases = StorageWordPacking.aliases(arguments)
-      // Reset overrides ordered writes only for the explicitly initialized fields.
-      val resetWrites = ir.initial match {
-        case FieldInitialState(entries) => entries.zipWithIndex.flatMap { case (fields, index) =>
-          fields.map { field =>
-            val (_, offset, width) = StorageLayout.field(ir.entry, field.path)
-            s"next.write<$offset, $width>(true, $index, ${StorageWordPacking.constant(field.value, width)});"
-          }
-        }
-        case UnspecifiedInitialState => Vector.empty
-      }
-      val reset = if (resetWrites.isEmpty) "(void)reset;" else
-        s"if (reset != 0) {\n${resetWrites.mkString("\n")}\n}"
-      val writeIndices = specs.zipWithIndex.map { case ((id, offset, width), i) => id -> (i, offset, width) }.toMap
-      val writes = ir.operations.flatMap {
-        case op if writeIndices.contains(op.id.value) =>
-          val (i, offset, width) = writeIndices(op.id.value)
-          Some(s"next.write<$offset, $width>(guard_$i != 0, index_$i, value_$i);")
-        case op: UpdateOp =>
-          val params = op.params.indices.map(i => s", function_parameter_${op.id.value}_$i").mkString
-          val name = StorageFunctionCpp.callable(functions(op.transform))
-          Some(s"next.update(current, function_guard_${op.id.value} != 0, $name$params);")
-        case op: CamWriteOp =>
-          val (_, offset, width) = op.fieldPath.map(StorageLayout.field(ir.entry, _)).getOrElse((ir.entry.shape, 0, ir.entry.totalWidth))
-          val params = op.params.indices.map(i => s", function_parameter_${op.id.value}_$i").mkString
-          val name = StorageFunctionCpp.callable(functions(op.predicate))
-          Some(s"next.camWrite<$offset, $width>(current, function_guard_${op.id.value} != 0, function_value_${op.id.value}, $name$params);")
-        case _ => None
-      }.mkString("\n")
-      s"""extern "C" void ${cycleName(ir.id)}(svBit epoch$args) {
-         |  $aliases
-         |  auto &next = storage_${ir.id.value}[epoch == 0];
-         |  const auto &current = storage_${ir.id.value}[epoch != 0];
-         |  next = current;
-         |  $writes
-         |  $reset
-         |}""".stripMargin
-    }.mkString("\n")
-    s"""// Generated from storage IR. Do not edit.
-       |// Reset levels are sampled on each storage clock's rising edge.
-       |#include "storage.hpp"
-       |#include "svdpi.h"
-       |$layoutIncludes
-       |$functionInclude
-       |$storageModels
-       |$readFunctions
-       |$readBatches
-       |${ordered.map(ir => StorageFunctionQueries.cpp(ir)).mkString("\n")}
-       |$cycleFunctions
-       |""".stripMargin
-  }
+  private[IntentionModel] def cpp(models: Vector[StorageIR], compiled: StorageCompiledArtifacts): String =
+    compiled.files.toMap.apply("storage_dpi.cpp")
 
-  def functionDefinitions(models: Vector[StorageIR]): Vector[StorageFunctionDef] = {
-    models.flatMap(_.functions).groupBy(_.id).toVector.sortBy(_._1.value).map { case (_, definitions) =>
-      require(definitions.distinct.size == 1, "conflicting global function ID")
-      definitions.head
-    }
-  }
-
-  def emit(models: Vector[StorageIR], directory: Path): Unit = {
-    val compiled = StorageFunctionArtifacts.compile(models)
-    val source = cpp(models, compiled)
-    StorageFunctionArtifacts.emit(compiled, directory)
-    Files.createDirectories(directory)
-    val stale = Files.newDirectoryStream(directory, "storage-*.json")
-    try {
-      val keep = models.map(ir => s"storage-${ir.id.value}.json").toSet
-      val iterator = stale.iterator()
-      while (iterator.hasNext) {
-        val file = iterator.next()
-        if (!keep(file.getFileName.toString)) {
-          val id = StorageIRJson.readId(new String(Files.readAllBytes(file), UTF_8))
-          require(file.getFileName.toString == s"storage-${id.value}.json", "unexpected descriptor filename")
-          Files.delete(file)
-        }
-      }
-    } finally stale.close()
-    models.foreach(ir => Files.write(directory.resolve(s"storage-${ir.id.value}.json"),
-      StorageIRJson.encode(ir).getBytes(UTF_8)))
-    Files.write(directory.resolve("storage_dpi.cpp"), source.getBytes(UTF_8))
-  }
+  def emit(models: Vector[StorageIR], directory: Path): Unit =
+    StorageFunctionArtifacts.emit(StorageFunctionArtifacts.compile(models), directory)
 }
 
 /** Validate generated artifacts or regenerate C++ from saved JSON descriptors. */
@@ -586,8 +442,7 @@ object StorageBackend {
 
 /** One option for all Storage declarations in an elaboration. */
 final case class StorageBackendAnnotation(
-  backend: StorageBackend,
-  runtimeHeader: String = "src/test/scala/csrc/storage/storage.hpp"
+  backend: StorageBackend
 ) extends NoTargetAnnotation with Unserializable
 
 object StorageBackendAnnotation extends HasShellOptions {
@@ -600,19 +455,16 @@ object StorageBackendAnnotation extends HasShellOptions {
 }
 
 object StorageModelStage {
-  private val defaultRuntime = Paths.get("src/test/scala/csrc/storage/storage.hpp")
-
   /** Generate the same module source for either target. The stage owns the
     * backend scope, session, instance IDs and software artifact emission.
     */
   def emit(
     generator: () => RawModule,
     buildDirectory: Path,
-    backend: StorageBackend = StorageBackend.RTL,
-    runtimeHeader: Path = defaultRuntime
+    backend: StorageBackend = StorageBackend.RTL
   ): Vector[StorageIR] = {
     val build = buildDirectory.toAbsolutePath.normalize()
-    withBackend(StorageBackendAnnotation(backend, runtimeHeader.toString), build) { session =>
+    withBackend(StorageBackendAnnotation(backend), build) { session =>
       (new top.XiangShanStage).execute(
         Array("--target", "systemverilog", "--target-dir", build.toString),
         Seq(ChiselGeneratorAnnotation(generator), FirtoolOption("--split-verilog"),
@@ -621,10 +473,9 @@ object StorageModelStage {
     }
   }
 
-  private[IntentionModel] def artifacts(models: Vector[StorageIR], build: Path, runtimeHeader: Path): Unit = {
+  private[IntentionModel] def artifacts(models: Vector[StorageIR], build: Path): Unit = {
     val generated = build.resolve("generated-src")
     StorageDPIEmitter.emit(models, generated)
-    Files.copy(runtimeHeader, generated.resolve("storage.hpp"), StandardCopyOption.REPLACE_EXISTING)
   }
 
   /** Called around the complete stage pipeline so conversion seals the same
@@ -635,15 +486,13 @@ object StorageModelStage {
     val implementation = option.backend match {
       case StorageBackend.RTL => Storage.RTL
       case StorageBackend.CoSim(readBridge) =>
-        require(Files.isRegularFile(Paths.get(option.runtimeHeader)),
-          s"Storage runtime header is missing: ${option.runtimeHeader}")
         new Storage.Backend {
           def apply[T <: Data](gen: T, entries: Int, initial: Option[Seq[T]]): Storage[T] =
             new ModelStorage(gen, entries, initial, readBridge)(session)
         }
     }
     val result = Storage.withBackend(implementation)(generate(session))
-    if (option.backend != StorageBackend.RTL) artifacts(session.models, build, Paths.get(option.runtimeHeader))
+    if (option.backend != StorageBackend.RTL) artifacts(session.models, build)
     result
   }
 }
