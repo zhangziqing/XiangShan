@@ -78,12 +78,12 @@ class ModelStorage[T <: Data](
     val capturedIndex = address(index)
     val value = readBridge match {
       case StorageReadBridgeMode.PerRead =>
-        val bridge = Module(new StorageReadBridge(layout.totalWidth, builder.id, builder.nextOp))
+        val bridge = Module(new StorageReadBridge(layout.width, builder.id, builder.nextOp))
         bridge.io.index := index
         reads += bridge
         bridge.io.value
       case StorageReadBridgeMode.PerStorage =>
-        val result = Wire(UInt(layout.totalWidth.W))
+        val result = Wire(UInt(layout.width.W))
         wires += result
         batchReads += capturedIndex -> result
         result
@@ -105,7 +105,7 @@ class ModelStorage[T <: Data](
     val capturedIndex = address(index)
     val normalized = Wire(prototype.cloneType)
     normalized := content
-    val tpe = path.map(StorageLayout.field(layout, _)._1).getOrElse(layout.shape)
+    val tpe = path.map(StorageLayout.field(layout, _)._1).getOrElse(layout.`type`)
     val value = capture(normalized.asUInt, StorageLayout.width(tpe), tpe)
     builder.write(guard, capturedIndex, value, path, location)
   }
@@ -122,7 +122,7 @@ class ModelStorage[T <: Data](
         (entry: T, args: Vector[Data]) => f(entry, rebuild(args)), None, location)
       val values = inputs.map { data =>
         val paramLayout = StorageLayout.fromData(data)
-        capture(data.asUInt, paramLayout.totalWidth, paramLayout.shape)
+        capture(data.asUInt, paramLayout.width, paramLayout.`type`)
       }
       (fid, values)
     }
@@ -162,7 +162,7 @@ class ModelStorage[T <: Data](
       captured.inputs.map(data => () => data.cloneType), captured.body, normalize, location)
     val params = captured.inputs.map { data =>
       val layout = StorageLayout.fromData(data)
-      capture(data.asUInt, layout.totalWidth, layout.shape)
+      capture(data.asUInt, layout.width, layout.`type`)
     }
     (fid, params, prototype)
   }
@@ -177,7 +177,7 @@ class ModelStorage[T <: Data](
     context()
     val location = source
     val (fid, params, prototype) = capturedFunction(captured, None, location)
-    val tpe = StorageLayout.fromData(prototype).shape
+    val tpe = StorageLayout.fromData(prototype).`type`
     val results = queryFunction(fid, params, Vector.fill(entries)(tpe))
     builder.foreach(fid, params, results.map(x => x: Data), tpe, location)
     results.map(_.asTypeOf(prototype).readOnly)
@@ -193,7 +193,7 @@ class ModelStorage[T <: Data](
       case HitIndices => Vector.fill(entries)(UIntType(math.max(1, BigInt(entries).bitLength)))
       case ReadMatches(n) =>
         require(n > 0 && n <= entries, "camRead maxHits must be between 1 and entries")
-        Vector.fill(n)(Vector(layout.shape, UIntType(1))).flatten
+        Vector.fill(n)(Vector(layout.`type`, UIntType(1))).flatten
     }
     val active = enabled.map(e => capture(e.asUInt, 1, UIntType(1)))
     val results = queryFunction(fid, params, types, active, query.isInstanceOf[ReadMatches])
@@ -219,7 +219,7 @@ class ModelStorage[T <: Data](
     val guard = capture(when.cond.asUInt, 1, UIntType(1))
     val normalized = Wire(prototype.cloneType)
     normalized := content
-    val tpe = path.map(StorageLayout.field(layout, _)._1).getOrElse(layout.shape)
+    val tpe = path.map(StorageLayout.field(layout, _)._1).getOrElse(layout.`type`)
     val value = capture(normalized.asUInt, StorageLayout.width(tpe), tpe)
     builder.camWrite(fid, guard, params, path, value, location)
   }
@@ -247,7 +247,7 @@ class ModelStorage[T <: Data](
     reads.foreach(r => connections += r.io.epoch -> cycle.io.epoch)
     functionQueries.foreach(r => connections += r.io.epoch -> cycle.io.epoch)
     if (batchReads.nonEmpty) {
-      val batch = Module(new StorageReadBatchBridge(layout.totalWidth, builder.id, batchReads.size))
+      val batch = Module(new StorageReadBatchBridge(layout.width, builder.id, batchReads.size))
       connections += batch.io.epoch -> cycle.io.epoch
       batchReads.zipWithIndex.foreach { case ((index, result), i) =>
         connections ++= Seq(batch.io.index(i) -> builder.data(index), result -> batch.io.value(i))

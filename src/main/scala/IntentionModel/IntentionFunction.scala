@@ -42,10 +42,10 @@ private[IntentionModel] class StorageFunctionModule[T <: Data, R <: Data](
   private val parameters = makeParams.map(_())
   private val prototypes = prototype +: parameters
   private val layouts = prototypes.map(StorageLayout.fromData)
-  require(layouts.forall(_.totalWidth > 0), "function inputs must have positive known widths")
+  require(layouts.forall(_.width > 0), "function inputs must have positive known widths")
   private val input = IO(Input(prototype)).suggestName("argument_0")
   val arguments: Vector[Data] = Vector(input) ++ layouts.tail.zipWithIndex.map { case (layout, i) =>
-    IO(Input(UInt(layout.totalWidth.W))).suggestName(s"argument_${i + 1}")
+    IO(Input(UInt(layout.width.W))).suggestName(s"argument_${i + 1}")
   }
   private val params = arguments.tail.zip(parameters).map { case (argument, p) => argument.asTypeOf(p).readOnly }
   private val raw = callback(input.readOnly, params)
@@ -57,8 +57,8 @@ private[IntentionModel] class StorageFunctionModule[T <: Data, R <: Data](
   require(normalized.isWidthKnown, "function result must have explicit, known widths")
   val resultType: R = chiselTypeOf(normalized)
   private val resultLayout = StorageLayout.fromData(resultType)
-  require(resultLayout.totalWidth > 0, "function output must have a positive known width")
-  val result = IO(Output(UInt(resultLayout.totalWidth.W)))
+  require(resultLayout.width > 0, "function output must have a positive known width")
+  val result = IO(Output(UInt(resultLayout.width.W)))
   result := normalized.asUInt
   annotate(new ChiselAnnotation {
     def toFirrtl = StorageFunctionCaptureAnnotation(id, StorageFunctionModule.this.name, source,

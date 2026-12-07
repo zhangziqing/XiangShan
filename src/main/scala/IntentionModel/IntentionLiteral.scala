@@ -13,7 +13,7 @@ object StorageLiteral {
     val fields = values.map { value =>
       require(value.topBindingOpt.exists(_.isInstanceOf[LitBinding]),
         "ModelStorage initialization requires a scalar or aggregate literal")
-      layout.leaves.flatMap { leaf =>
+      layout.fields.flatMap { leaf =>
         val member = leaf.path.foldLeft(value) {
           case (record: Record, BundleField(name)) => record.elements(name)
           case (vector: Vec[_], VecElement(index)) => vector(index)

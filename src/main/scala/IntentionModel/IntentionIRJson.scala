@@ -18,7 +18,7 @@ object StorageIRJson {
   implicit val fieldRW: ReadWriter[BundleField] = macroRW
   implicit val elementRW: ReadWriter[VecElement] = macroRW
   implicit val stepRW: ReadWriter[FieldStep] = ReadWriter.merge(fieldRW, elementRW)
-  implicit val leafRW: ReadWriter[LeafLayout] = macroRW
+  implicit val leafRW: ReadWriter[EntryField] = macroRW
   implicit val layoutRW: ReadWriter[EntryLayout] = macroRW
   implicit val signalRW: ReadWriter[SignalRef] = macroRW
   implicit val signalValueRW: ReadWriter[SignalValue] = macroRW
@@ -62,7 +62,7 @@ object StorageIRJson {
   private def validateDecoded(ir: StorageIR): Unit = {
     require(ir.schemaVersion == StorageIR.CurrentVersion, "unsupported storage IR schema")
     require(ir.id.value >= 0 && ir.entries > 0, "invalid storage identity or capacity")
-    require(ir.entry == StorageLayout(ir.entry.shape), "inconsistent entry layout or packing")
+    require(ir.entry == StorageLayout(ir.entry.`type`), "inconsistent entry layout or packing")
     require(ir.clock.target.nonEmpty && ir.clock.tpe == UIntType(1), "invalid clock reference")
     require(ir.reset.signal.target.nonEmpty && ir.reset.signal.tpe == UIntType(1), "invalid reset reference")
     require(ir.instancePath.forall(_.nonEmpty), "empty instance path")
@@ -71,7 +71,7 @@ object StorageIRJson {
     ir.initial match {
       case FieldInitialState(entries) =>
         require(entries.size == ir.entries, "initial state must describe every entry")
-        val leaves = ir.entry.leaves.map(leaf => leaf.path -> leaf).toMap
+        val leaves = ir.entry.fields.map(leaf => leaf.path -> leaf).toMap
         entries.foreach { fields =>
           require(fields.map(_.path).distinct.size == fields.size, "duplicate reset field")
           fields.foreach { field =>
@@ -106,12 +106,12 @@ object StorageIRJson {
       require(f.inputs.nonEmpty && f.inputClasses.size == f.inputs.size && f.inputClasses.forall(_.nonEmpty) && f.outputClass.nonEmpty,
         "invalid function capture metadata")
       require(f.source.file.nonEmpty && f.source.line > 0 && f.source.column.forall(_ > 0), "invalid function source")
-      (f.inputs :+ f.output).foreach(l => require(l == StorageLayout(l.shape), "invalid function layout"))
+      (f.inputs :+ f.output).foreach(l => require(l == StorageLayout(l.`type`), "invalid function layout"))
     }
     val functions = ir.functions.map(f => f.id -> f).toMap
     def function(id: FunctionId, params: Vector[Operand]): StorageFunctionDef = {
       val f = functions.getOrElse(id, throw new IllegalArgumentException(s"unresolved function $id"))
-      require(f.inputs.map(_.shape) == Vector(ir.entry.shape) ++ params.map(operand), "function signature mismatch")
+      require(f.inputs.map(_.`type`) == Vector(ir.entry.`type`) ++ params.map(operand), "function signature mismatch")
       f
     }
     require(ir.operations.map(_.id).distinct.size == ir.operations.size, "duplicate operation ID")
@@ -125,23 +125,23 @@ object StorageIRJson {
     def index(i: Operand): Unit = require(operand(i).isInstanceOf[UIntType], "index must be unsigned")
     def field(path: Option[Vector[FieldStep]]): StorageType = path match {
       case Some(p) => require(p.nonEmpty, "field writes must select a member"); StorageLayout.field(ir.entry, p)._1
-      case None => ir.entry.shape
+      case None => ir.entry.`type`
     }
     ir.operations.foreach { op =>
       require(op.id.value >= 0 && op.source.file.nonEmpty && op.source.line > 0, "invalid operation metadata")
       require(op.source.column.forall(_ > 0), "invalid source column")
       op match {
         case ReadOp(id, _, i, r, _) =>
-          index(i); result(id, r, ir.entry.shape)
+          index(i); result(id, r, ir.entry.`type`)
           require(values(r).binding match { case ReadResultValue(`id`, _) => true; case _ => false },
             "read result anchor mismatch")
-        case WriteOp(_, _, g, i, v, _) => guard(g); index(i); require(operand(v) == ir.entry.shape)
+        case WriteOp(_, _, g, i, v, _) => guard(g); index(i); require(operand(v) == ir.entry.`type`)
         case WriteFieldOp(_, _, g, i, p, v, _) => guard(g); index(i); require(operand(v) == field(Some(p)))
         case CamQueryOp(id, _, query, p, params, rs, _, enabled) =>
           enabled.foreach(guard)
           require(enabled.isEmpty || query == AnyMatch || query == HitVector,
             "explicit enable requires a mask or scalar query")
-          require(function(p, params).output.shape == UIntType(1))
+          require(function(p, params).output.`type` == UIntType(1))
           query match {
             case AnyMatch => require(rs.size == 1); result(id, rs.head, UIntType(1))
             case HitVector => require(rs.size == ir.entries); rs.foreach(result(id, _, UIntType(1)))
@@ -152,17 +152,17 @@ object StorageIRJson {
             case ReadMatches(n) =>
               require(n > 0 && n <= ir.entries && rs.size == n * 2)
               rs.grouped(2).foreach { pair =>
-                result(id, pair(0), ir.entry.shape)
+                result(id, pair(0), ir.entry.`type`)
                 result(id, pair(1), UIntType(1))
               }
           }
         case CamWriteOp(_, _, g, p, params, path, v, _) =>
-          guard(g); require(function(p, params).output.shape == UIntType(1)); require(operand(v) == field(path))
+          guard(g); require(function(p, params).output.`type` == UIntType(1)); require(operand(v) == field(path))
         case UpdateOp(_, _, g, transform, params, _) =>
-          guard(g); require(function(transform, params).output.shape == ir.entry.shape)
+          guard(g); require(function(transform, params).output.`type` == ir.entry.`type`)
         case ForeachOp(id, _, transform, params, rs, _) =>
           require(rs.size == ir.entries)
-          val output = function(transform, params).output.shape
+          val output = function(transform, params).output.`type`
           rs.foreach(result(id, _, output))
       }
     }

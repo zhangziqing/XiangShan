@@ -26,11 +26,11 @@ final case class VecType(size: Int, element: StorageType) extends StorageType
 sealed trait FieldStep
 final case class BundleField(name: String) extends FieldStep
 final case class VecElement(index: Int) extends FieldStep
-final case class LeafLayout(path: Vector[FieldStep], offset: Int, width: Int, signed: Boolean)
+final case class EntryField(path: Vector[FieldStep], offset: Int, width: Int, signed: Boolean)
 final case class EntryLayout(
-  shape: StorageType,
-  totalWidth: Int,
-  leaves: Vector[LeafLayout],
+  @upickle.implicits.key("shape") `type`: StorageType,
+  @upickle.implicits.key("totalWidth") width: Int,
+  @upickle.implicits.key("leaves") fields: Vector[EntryField],
   packing: String
 )
 
@@ -123,9 +123,9 @@ object StorageLayout {
   }
 
   def apply(shape: StorageType): EntryLayout = {
-    def flatten(tpe: StorageType, path: Vector[FieldStep], offset: Int): Vector[LeafLayout] = tpe match {
-      case UIntType(w) => Vector(LeafLayout(path, offset, w, signed = false))
-      case SIntType(w) => Vector(LeafLayout(path, offset, w, signed = true))
+    def flatten(tpe: StorageType, path: Vector[FieldStep], offset: Int): Vector[EntryField] = tpe match {
+      case UIntType(w) => Vector(EntryField(path, offset, w, signed = false))
+      case SIntType(w) => Vector(EntryField(path, offset, w, signed = true))
       case BundleType(fields) =>
         var next = offset
         fields.flatMap { case (name, child) =>
@@ -159,7 +159,7 @@ object StorageLayout {
 
   /** Resolve a static member, including aggregate members, at generation time. */
   def field(layout: EntryLayout, path: Vector[FieldStep]): (StorageType, Int, Int) = {
-    val (selected, offset) = path.foldLeft((layout.shape, 0)) {
+    val (selected, offset) = path.foldLeft((layout.`type`, 0)) {
       case ((BundleType(fields), base), BundleField(name)) =>
         val index = fields.indexWhere(_._1 == name)
         require(index >= 0, s"unknown bundle field: $name")
@@ -259,7 +259,7 @@ final class StorageIRBuilder(
   }
   private[IntentionModel] def read(index: ValueId, data: Data, source: SourceLoc): Unit = {
     val op = nextOp
-    val result = capture(data, layout.shape, Some(op))
+    val result = capture(data, layout.`type`, Some(op))
     ops += ReadOp(op, ops.size, Operand(index), result, source)
   }
   private[IntentionModel] def write(
