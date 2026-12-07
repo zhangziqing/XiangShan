@@ -97,6 +97,16 @@ class ModelStorage[T <: Data](
   }
   override final def read(index: UInt): T = query(index, source)
 
+  // Field APIs are not implemented by this legacy backend.
+  override final def readField[D <: Data](index: Int, field: FieldOf[T, D]): D =
+    throw new UnsupportedOperationException("ModelStorage does not support readField")
+  override final def readField[D <: Data](index: UInt, field: FieldOf[T, D]): D =
+    throw new UnsupportedOperationException("ModelStorage does not support readField")
+  override final def foreachField[D <: Data, A <: Data](field: FieldOf[T, D], f: D => A): Seq[A] =
+    throw new UnsupportedOperationException("ModelStorage does not support foreachField")
+  override final def updateField[D <: Data](field: FieldOf[T, D], f: D => D): Unit =
+    throw new UnsupportedOperationException("ModelStorage does not support updateField")
+
   private def recordWrite[D <: Data](
     index: UInt, prototype: D, content: D, path: Option[Vector[FieldStep]], location: SourceLoc
   ): Unit = {
