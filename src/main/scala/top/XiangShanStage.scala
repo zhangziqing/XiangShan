@@ -21,7 +21,7 @@ import chisel3.stage._
 import xiangshan.transforms._
 import circt.stage.CLI
 import circt.stage.ChiselStage
-import IntentionModel.{StorageBackendAnnotation, StorageModelStage}
+import IntentionModel.{IntentionBackendAnnotation, IntentionModelStage}
 import firrtl.options.TargetDirAnnotation
 import java.nio.file.Paths
 
@@ -39,7 +39,7 @@ class XiangShanStage extends ChiselStage {
     EnablePrintfAnnotation.addOptions(parser)
     DisableAllPrintAnnotation.addOptions(parser)
     RemoveAssertAnnotation.addOptions(parser)
-    StorageBackendAnnotation.addOptions(parser)
+    IntentionBackendAnnotation.addOptions(parser)
   }
 
   override def run(annotations: firrtl.AnnotationSeq): firrtl.AnnotationSeq = {
@@ -50,8 +50,8 @@ class XiangShanStage extends ChiselStage {
         firrtl.options.Dependency[chisel3.stage.phases.AddImplicitOutputAnnotationFile],
         firrtl.options.Dependency[chisel3.stage.phases.AddSerializationAnnotations],
         firrtl.options.Dependency[chisel3.stage.phases.Convert],
-        firrtl.options.Dependency[IntentionModel.StorageCapturePhase],
-        firrtl.options.Dependency[IntentionModel.StorageFunctionPhase],
+        firrtl.options.Dependency[IntentionModel.IntentionCapturePhase],
+        firrtl.options.Dependency[IntentionModel.IntentionFunctionPhase],
         firrtl.options.Dependency[xiangshan.transforms.PrintModuleName],
         firrtl.options.Dependency[xiangshan.transforms.PrintControl],
         firrtl.options.Dependency[chisel3.stage.phases.AddDedupGroupAnnotations],
@@ -63,15 +63,15 @@ class XiangShanStage extends ChiselStage {
         firrtl.options.Dependency[firrtl.stage.phases.Checks]
       )
     )
-    val backends = annotations.collect { case a: StorageBackendAnnotation => a }
+    val backends = annotations.collect { case a: IntentionBackendAnnotation => a }
     require(backends.size <= 1, "Specify only one storage backend per elaboration")
     backends.headOption match {
       case None => pm.transform(annotations)
       case Some(option) =>
         val build = annotations.collectFirst { case TargetDirAnnotation(path) => Paths.get(path) }
           .getOrElse(Paths.get("."))
-        StorageModelStage.withBackend(option, build) { _ =>
-          pm.transform(annotations.filterNot(_.isInstanceOf[StorageBackendAnnotation]))
+        IntentionModelStage.withBackend(option, build) { _ =>
+          pm.transform(annotations.filterNot(_.isInstanceOf[IntentionBackendAnnotation]))
         }
     }
   }
