@@ -408,22 +408,16 @@ object StorageDescriptorMain {
     val directory = Paths.get(args(1))
     val stream = Files.newDirectoryStream(directory, "storage-*.json")
     val files = try stream.iterator().asScala.toVector.sortBy(_.getFileName.toString) finally stream.close()
-    val decoded = files.map(file => file -> StorageIRJson.decode(new String(Files.readAllBytes(file), UTF_8)))
-    decoded.foreach { case (file, model) =>
-      require(file.getFileName.toString == s"storage-${model.id.value}.json", "descriptor filename/ID mismatch")
+    val descriptors = files.map { file =>
+      val text = new String(Files.readAllBytes(file), UTF_8)
+      val id = StorageIRJson.readId(text)
+      require(file.getFileName.toString == s"storage-${id.value}.json", "descriptor filename/ID mismatch")
+      ujson.read(text)
     }
-    val models = decoded.map(_._2).sortBy(_.id.value)
-    val source = directory.resolve("storage_dpi.cpp")
-    if (args(0) == "--check") {
-      val compiled = StorageFunctionArtifacts.compile(models)
-      require(new String(Files.readAllBytes(source), UTF_8) == StorageDPIEmitter.cpp(models, compiled),
-        "generated Storage DPI C++ is stale")
-      StorageFunctionArtifacts.check(compiled, directory)
-      println(s"Validated ${models.size} storage descriptors, generated DPI C++ and function artifacts")
-    } else {
-      StorageDPIEmitter.emit(models, directory)
-      println(s"Generated DPI C++ from ${models.size} storage descriptors")
-    }
+    val compiled = StorageFunctionArtifacts.compileDescriptors(ujson.Arr.from(descriptors))
+    if (args(0) == "--check") StorageFunctionArtifacts.check(compiled, directory)
+    else StorageFunctionArtifacts.emit(compiled, directory)
+    println(s"${if (args(0) == "--check") "Validated" else "Generated"} CIRCT artifacts for ${descriptors.size} storages")
   }
 }
 
