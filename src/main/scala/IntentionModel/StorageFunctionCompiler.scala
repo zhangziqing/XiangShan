@@ -36,7 +36,7 @@ private[IntentionModel] object StorageFunctionCompiler {
   private val bridges = scala.collection.mutable.Map.empty[String, StorageBridgeABI]
   def bridge(input: ujson.Value): StorageBridgeABI = bridges.synchronized {
     bridges.getOrElseUpdate(ujson.write(input), {
-      val result = request("-abi", input)
+      val result = request("", ujson.Obj("bridge" -> input))
       StorageBridgeABI(result("name").str, result("source").str, result("words").num.toInt,
         result("fields").arr.toVector.map(f => StorageQueryField(f("width").num.toInt, f("offset").num.toInt)))
     })

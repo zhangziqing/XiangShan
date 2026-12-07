@@ -7,9 +7,11 @@ import scala.jdk.CollectionConverters._
 
 /** Submit complete captured programs and publish only successful backend bundles. */
 object StorageFunctionArtifacts {
-  private val generated = ("(?:function-[0-9]+\\.chirrtl\\.fir|storage-layout-[0-9]+\\.fir|" +
+  private val generated = ("(?:function-[0-9]+\\.chirrtl\\.fir|" +
     "storage_layout_[0-9]+\\.hpp|storage-[0-9]+\\.json|storage_functions\\.hpp|" +
-    "storage_dpi\\.cpp|storage\\.hpp|storage_functions/.*)").r
+    "storage_dpi\\.cpp|storage\\.hpp|Storage(?:ReadBridge_[0-9]+_[0-9]+|ReadBatchBridge_[0-9]+|CycleBridge_[0-9]+|FunctionQuery_[0-9]+_[0-9]+_fn_[0-9]+)\\.sv|storage_functions/.*)").r
+
+  private val obsolete = "storage-layout-[0-9]+\\.fir".r
 
   private[IntentionModel] def compile(models: Vector[StorageIR]): StorageCompiledArtifacts =
     compileDescriptors(ujson.Arr.from(models.sortBy(_.id.value).map(ir => ujson.read(StorageIRJson.encode(ir)))))
@@ -29,7 +31,8 @@ object StorageFunctionArtifacts {
     if (!Files.exists(directory)) return Vector.empty
     val stream = Files.walk(directory)
     try stream.iterator().asScala.filter(Files.isRegularFile(_)).filter(file =>
-      generated.pattern.matcher(directory.relativize(file).toString).matches()).toVector
+      (generated.pattern.matcher(directory.relativize(file).toString).matches() ||
+        obsolete.pattern.matcher(directory.relativize(file).toString).matches())).toVector
     finally stream.close()
   }
 

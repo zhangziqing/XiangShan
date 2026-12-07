@@ -342,7 +342,7 @@ class StorageCycleBridge(
   extras: Vector[(String, Int)] = Vector.empty, extraGuards: Vector[String] = Vector.empty
 )
   extends BlackBox with HasBlackBoxInline {
-  private val arguments = StorageDPIEmitter.cycleArguments(widths, extras)
+  private val arguments = StorageDPIEmitter.cyclePins(widths, extras)
   private val guards = (if (initialized) Vector("reset") else Vector.empty) ++
     widths.indices.map(i => s"guard_$i") ++ extraGuards
   private val abi = StorageFunctionCompiler.bridge(ujson.Obj(
@@ -357,8 +357,8 @@ class StorageCycleBridge(
 /** Bind captured source operands and submit sealed descriptors to CIRCT. */
 object StorageDPIEmitter {
 
-  /** Keep the direct DPI argument order and widths identical in SV and C++. */
-  private[IntentionModel] def cycleArguments(
+  /** Declare named logical pins; CIRCT prepares the positional DPI signature. */
+  private[IntentionModel] def cyclePins(
     writes: Vector[(Int, Int)], extras: Vector[(String, Int)]
   ): Vector[(String, Int)] = {
     val arguments = Vector("reset" -> 1) ++ writes.zipWithIndex.flatMap { case ((index, value), i) =>
