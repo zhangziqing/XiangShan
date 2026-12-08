@@ -536,10 +536,11 @@ class SramedDataArray(implicit p: Parameters) extends AbstractBankedDataArray {
         read_result(div_index)(bank_index)(way_index).ecc := getECCFromEncWord(data_bank.io.r.data)
         read_result(div_index)(bank_index)(way_index).raw_data := getDataFromEncWord(data_bank.io.r.data) ^ pseudo_data_toggle_mask(bank_index)
 
-        if (EnableDataEcc) {
+        if (EnableDataEcc && dcacheParameters.dataCode.canDetect) {
           val ecc_data = read_result(div_index)(bank_index)(way_index).asECCData()
-          val ecc_data_delayed = RegEnable(ecc_data, RegNext(read_en))
-          read_result(div_index)(bank_index)(way_index).error_delayed := dcacheParameters.dataCode.decode(ecc_data_delayed).error
+          // Decoding commutes with the enabled register; retain only its result.
+          read_result(div_index)(bank_index)(way_index).error_delayed :=
+            RegEnable(dcacheParameters.dataCode.decode(ecc_data).error, RegNext(read_en))
           read_error_delayed_result(div_index)(bank_index)(way_index) := read_result(div_index)(bank_index)(way_index).error_delayed
         } else {
           read_result(div_index)(bank_index)(way_index).error_delayed := false.B
@@ -862,10 +863,11 @@ class BankedDataArray(implicit p: Parameters) extends AbstractBankedDataArray {
         bank_result(div_index)(bank_index)(way_index).ecc := getECCFromEncWord(data_bank.io.r.data(way_index))
         bank_result(div_index)(bank_index)(way_index).raw_data := getDataFromEncWord(data_bank.io.r.data(way_index)) ^ Mux(mbistAck, 0.U, pseudo_data_toggle_mask(bank_index))
 
-        if (EnableDataEcc) {
+        if (EnableDataEcc && dcacheParameters.dataCode.canDetect) {
           val ecc_data = bank_result(div_index)(bank_index)(way_index).asECCData()
-          val ecc_data_delayed = RegEnable(ecc_data, RegNext(read_enable))
-          bank_result(div_index)(bank_index)(way_index).error_delayed := dcacheParameters.dataCode.decode(ecc_data_delayed).error
+          // Decoding commutes with the enabled register; retain only its result.
+          bank_result(div_index)(bank_index)(way_index).error_delayed :=
+            RegEnable(dcacheParameters.dataCode.decode(ecc_data).error, RegNext(read_enable))
           read_bank_error_delayed(div_index)(bank_index)(way_index) := bank_result(div_index)(bank_index)(way_index).error_delayed
         } else {
           bank_result(div_index)(bank_index)(way_index).error_delayed := false.B
@@ -919,11 +921,11 @@ class BankedDataArray(implicit p: Parameters) extends AbstractBankedDataArray {
       RegEnable(readline_resp(i), io.readline_stall | mbist_ack)
     )
 
-    if (EnableDataEcc) {
+    if (EnableDataEcc && dcacheParameters.dataCode.canDetect) {
       readline_error(i) := bank_result(readline_rr_div_addr)(i)(readline_rr_way_addr).error_delayed
-     //
-      val ecc_data_delayed = io.readline_resp(i).asECCData()
-      readline_error_delayed(i) := dcacheParameters.dataCode.decode(ecc_data_delayed).error
+      readline_error_delayed(i) := RegEnable(
+        dcacheParameters.dataCode.decode(readline_resp(i).asECCData()).error,
+        io.readline_can_resp | mbist_ack)
     } else {
       readline_error(i) := false.B
       readline_error_delayed(i) := false.B
