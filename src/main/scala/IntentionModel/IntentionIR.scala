@@ -60,6 +60,10 @@ sealed trait IntentionOperation { def id: OpId; def ordinal: Int; def source: So
 final case class ReadOp(
   id: OpId, ordinal: Int, index: Operand, result: ValueId, source: SourceLoc
 ) extends IntentionOperation
+final case class ReadFieldOp(
+  id: OpId, ordinal: Int, index: Operand, fieldPath: Vector[FieldStep],
+  result: ValueId, source: SourceLoc
+) extends IntentionOperation
 final case class WriteOp(
   id: OpId, ordinal: Int, guard: Operand, index: Operand, value: Operand, source: SourceLoc
 ) extends IntentionOperation
@@ -88,6 +92,14 @@ final case class UpdateOp(
 final case class ForeachOp(
   id: OpId, ordinal: Int, transform: FunctionId, params: Vector[Operand], results: Vector[ValueId], source: SourceLoc
 ) extends IntentionOperation
+final case class UpdateFieldOp(
+  id: OpId, ordinal: Int, guard: Operand, fieldPath: Vector[FieldStep],
+  transform: FunctionId, params: Vector[Operand], source: SourceLoc
+) extends IntentionOperation
+final case class ForeachFieldOp(
+  id: OpId, ordinal: Int, fieldPath: Vector[FieldStep], transform: FunctionId,
+  params: Vector[Operand], results: Vector[ValueId], source: SourceLoc
+) extends IntentionOperation
 
 /** Immutable boundary IR: no Chisel objects, callbacks, or runtime state. */
 final case class IntentionIR(
@@ -105,7 +117,7 @@ final case class IntentionIR(
 )
 
 object IntentionIR {
-  val CurrentVersion = 7
+  val CurrentVersion = 8
 }
 
 object EntryLayout {
@@ -259,10 +271,16 @@ final class IntentionIRBuilder(
     captured += Captured(value, data, tpe, read)
     value
   }
-  private[IntentionModel] def read(index: ValueId, data: Data, source: SourceLoc): Unit = {
+  private[IntentionModel] def read(
+    index: ValueId, data: Data, path: Option[Vector[FieldStep]], source: SourceLoc
+  ): Unit = {
     val op = nextOp
-    val result = capture(data, layout.`type`, Some(op))
-    ops += ReadOp(op, ops.size, Operand(index), result, source)
+    val tpe = path.map(EntryLayout.field(layout, _)._1).getOrElse(layout.`type`)
+    val result = capture(data, tpe, Some(op))
+    ops += (path match {
+      case Some(p) => ReadFieldOp(op, ops.size, Operand(index), p, result, source)
+      case None => ReadOp(op, ops.size, Operand(index), result, source)
+    })
   }
   private[IntentionModel] def write(
     guard: ValueId, index: ValueId, value: ValueId, path: Option[Vector[FieldStep]], source: SourceLoc
@@ -275,17 +293,25 @@ final class IntentionIRBuilder(
   }
   private[IntentionModel] def operations: Vector[IntentionOperation] = ops.toVector
   private[IntentionModel] def update(
-    guard: ValueId, function: FunctionId, params: Vector[ValueId], source: SourceLoc
+    guard: ValueId, function: FunctionId, params: Vector[ValueId], source: SourceLoc,
+    path: Option[Vector[FieldStep]] = None
   ): Unit = {
     val op = nextOp
-    ops += UpdateOp(op, ops.size, Operand(guard), function, params.map(Operand), source)
+    ops += (path match {
+      case Some(p) => UpdateFieldOp(op, ops.size, Operand(guard), p, function, params.map(Operand), source)
+      case None => UpdateOp(op, ops.size, Operand(guard), function, params.map(Operand), source)
+    })
   }
   private[IntentionModel] def foreach(
-    function: FunctionId, params: Vector[ValueId], results: Vector[Data], tpe: IntentionType, source: SourceLoc
+    function: FunctionId, params: Vector[ValueId], results: Vector[Data], tpe: IntentionType, source: SourceLoc,
+    path: Option[Vector[FieldStep]] = None
   ): Unit = {
     val op = nextOp
     val ids = results.map(capture(_, tpe, Some(op)))
-    ops += ForeachOp(op, ops.size, function, params.map(Operand), ids, source)
+    ops += (path match {
+      case Some(p) => ForeachFieldOp(op, ops.size, p, function, params.map(Operand), ids, source)
+      case None => ForeachOp(op, ops.size, function, params.map(Operand), ids, source)
+    })
   }
   private[IntentionModel] def camQuery(
     query: CamQuery, function: FunctionId, params: Vector[ValueId],
