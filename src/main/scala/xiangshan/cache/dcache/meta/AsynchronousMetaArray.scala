@@ -20,7 +20,9 @@ import freechips.rocketchip.tilelink.ClientMetadata
 import org.chipsalliance.cde.config.Parameters
 import chisel3._
 import chisel3.util._
+import chisel3.experimental.BundleLiterals._
 import xiangshan.{L1CacheErrorInfo}
+import utils.QueueModel.{FieldOf, IntentionCallback, Storage}
 import xiangshan.cache.CacheInstrucion._
 
 class Meta(implicit p: Parameters) extends DCacheBundle {
@@ -57,18 +59,23 @@ class ErrorMetaWriteReq(implicit p: Parameters) extends MetaReadReq {
   val error = new TLError()
 }
 
-class L1CohMetaArray(readPorts: Int, writePorts: Int, bypassRead: Boolean = true)(implicit p: Parameters) extends DCacheModule {
+// Ways share the set index and reset; masks still update each way independently.
+class CohMetaEntry(implicit p: Parameters) extends DCacheBundle {
+  val ways = Vec(nWays, new Meta)
+}
+
+class L1CohMetaArray(readPorts: Int, writePorts: Int, bypassRead: Boolean = true)(implicit p: Parameters) extends DCacheModule with IntentionCallback {
   val io = IO(new Bundle() {
     val read = Vec(readPorts, Flipped(DecoupledIO(new MetaReadReq)))
     val resp = Output(Vec(readPorts, Vec(nWays, new Meta)))
     val write = Vec(writePorts, Flipped(DecoupledIO(new CohMetaWriteReq)))
   })
 
-  val meta_array = RegInit(
-    VecInit(Seq.fill(nSets)(
-      VecInit(Seq.fill(nWays)(0.U.asTypeOf(new Meta)))
-    ))
-  )
+  // A set is one physical entry: every read selects all ways together.
+  private val entries = Storage(new CohMetaEntry, nSets,
+    Some(Seq.fill(nSets)((new CohMetaEntry).Lit(
+      (0 until nWays).map(way => ((entry: CohMetaEntry) => entry.ways(way).coh.state -> 0.U)): _*))))
+  private val wayFields = (0 until nWays).map(way => FieldOf(new CohMetaEntry)(_.ways(way)))
 
   val s0_way_wen = Wire(Vec(nWays, Vec(writePorts, Bool())))
   val s0_way_waddr = Wire(Vec(nWays, Vec(writePorts, UInt(idxBits.W))))
@@ -80,6 +87,8 @@ class L1CohMetaArray(readPorts: Int, writePorts: Int, bypassRead: Boolean = true
   (io.read.zip(io.resp)).zipWithIndex.foreach {
     case ((read, resp), i) =>
       read.ready := true.B
+      val readIndex = if (bypassRead) read.bits.idx else RegEnable(read.bits.idx, read.valid)
+      val readEntry = entries.read(readIndex)
       (0 until nWays).map(way => {
         val read_way_bypass = WireInit(false.B)
         val bypass_data = Wire(new Meta)
@@ -98,10 +107,10 @@ class L1CohMetaArray(readPorts: Int, writePorts: Int, bypassRead: Boolean = true
           resp(way) := Mux(
             RegEnable(read_way_bypass, read.valid),
             RegEnable(bypass_data, read_way_bypass),
-            RegEnable(meta_array(read.bits.idx)(way), read.valid)
+            RegEnable(readEntry.ways(way), read.valid)
           )
         } else {
-          resp(way) := meta_array(RegEnable(read.bits.idx, read.valid))(way)
+          resp(way) := readEntry.ways(way)
         }
       })
   }
@@ -118,13 +127,18 @@ class L1CohMetaArray(readPorts: Int, writePorts: Int, bypassRead: Boolean = true
           s1_way_waddr(way)(wport) := RegEnable(s0_way_waddr(way)(wport), s0_way_wen(way)(wport))
           s1_way_wdata(way)(wport) := RegEnable(s0_way_wdata(way)(wport), s0_way_wen(way)(wport))
           when (s1_way_wen(way)(wport)) {
-            meta_array(s1_way_waddr(way)(wport))(way) := s1_way_wdata(way)(wport)
+            entries.writeField(s1_way_waddr(way)(wport), wayFields(way), s1_way_wdata(way)(wport))
           }
       }
   }
 }
 
-class L1FlagMetaArray(readPorts: Int, writePorts: Int, enableBypass: Boolean = false)(implicit p: Parameters) extends DCacheModule {
+// Ways share the set index and reset; masks still update each way independently.
+class FlagMetaEntry(implicit p: Parameters) extends DCacheBundle {
+  val ways = Vec(nWays, Bool())
+}
+
+class L1FlagMetaArray(readPorts: Int, writePorts: Int, enableBypass: Boolean = false)(implicit p: Parameters) extends DCacheModule with IntentionCallback {
   val io = IO(new Bundle() {
     val read = Vec(readPorts, Flipped(DecoupledIO(new MetaReadReq)))
     val resp = Output(Vec(readPorts, Vec(nWays, Bool())))
@@ -133,11 +147,11 @@ class L1FlagMetaArray(readPorts: Int, writePorts: Int, enableBypass: Boolean = f
     // val cacheOp = Flipped(new L1CacheInnerOpIO)
   })
 
-  val meta_array = RegInit(
-    VecInit(Seq.fill(nSets)(
-      VecInit(Seq.fill(nWays)(0.U.asTypeOf(false.B)))
-    ))
-  )
+  // A set is one physical entry: every read selects all ways together.
+  private val entries = Storage(new FlagMetaEntry, nSets,
+    Some(Seq.fill(nSets)((new FlagMetaEntry).Lit(
+      (0 until nWays).map(way => ((entry: FlagMetaEntry) => entry.ways(way) -> false.B)): _*))))
+  private val wayFields = (0 until nWays).map(way => FieldOf(new FlagMetaEntry)(_.ways(way)))
 
   val s0_way_wen = Wire(Vec(nWays, Vec(writePorts, Bool())))
   val s0_way_waddr = Wire(Vec(nWays, Vec(writePorts, UInt(idxBits.W))))
@@ -149,6 +163,7 @@ class L1FlagMetaArray(readPorts: Int, writePorts: Int, enableBypass: Boolean = f
   (io.read.zip(io.resp)).zipWithIndex.foreach {
     case ((read, resp), i) =>
       read.ready := true.B
+      val readEntry = entries.read(RegEnable(read.bits.idx, read.valid))
       (0 until nWays).map(way => {
         val read_way_bypass = WireInit(false.B)
         val bypass_data = Wire(Bool())
@@ -168,10 +183,10 @@ class L1FlagMetaArray(readPorts: Int, writePorts: Int, enableBypass: Boolean = f
           resp(way) := Mux(
             RegEnable(read_way_bypass, read.valid),
             RegEnable(bypass_data, read_way_bypass),
-            meta_array(RegEnable(read.bits.idx, read.valid))(way)
+            readEntry.ways(way)
           )
         } else {
-          resp(way) := meta_array(RegEnable(read.bits.idx, read.valid))(way)
+          resp(way) := readEntry.ways(way)
         }
       })
   }
@@ -188,24 +203,31 @@ class L1FlagMetaArray(readPorts: Int, writePorts: Int, enableBypass: Boolean = f
           s1_way_waddr(way)(wport) := RegEnable(s0_way_waddr(way)(wport), s0_way_wen(way)(wport))
           s1_way_wdata(way)(wport) := RegEnable(s0_way_wdata(way)(wport), s0_way_wen(way)(wport))
           when (s1_way_wen(way)(wport)) {
-            meta_array(s1_way_waddr(way)(wport))(way) := s1_way_wdata(way)(wport)
+            entries.writeField(s1_way_waddr(way)(wport), wayFields(way), s1_way_wdata(way)(wport))
           }
       }
   }
 }
 
-class L1ErrorMetaArray(readPorts: Int, writePorts: Int, enableBypass: Boolean = true)(implicit p: Parameters) extends DCacheModule {
+// Ways share the set index and reset; masks still update each way independently.
+class ErrorMetaEntry(implicit p: Parameters) extends DCacheBundle {
+  val ways = Vec(nWays, new TLError())
+}
+
+class L1ErrorMetaArray(readPorts: Int, writePorts: Int, enableBypass: Boolean = true)(implicit p: Parameters) extends DCacheModule with IntentionCallback {
   val io = IO(new Bundle() {
     val read = Vec(readPorts, Flipped(DecoupledIO(new MetaReadReq)))
     val resp = Output(Vec(readPorts, Vec(nWays, new TLError())))
     val write = Vec(writePorts, Flipped(DecoupledIO(new ErrorMetaWriteReq())))
   })
 
-  val meta_array = RegInit(
-    VecInit(Seq.fill(nSets)(
-      VecInit(Seq.fill(nWays)(0.U.asTypeOf(new TLError())))
-    ))
-  )
+  // A set is one physical entry: every read selects all ways together.
+  private val entries = Storage(new ErrorMetaEntry, nSets,
+    Some(Seq.fill(nSets)((new ErrorMetaEntry).Lit(
+      (0 until nWays).flatMap(way => Seq(
+        ((entry: ErrorMetaEntry) => entry.ways(way).tl_denied -> false.B),
+        ((entry: ErrorMetaEntry) => entry.ways(way).tl_corrupt -> false.B))): _*))))
+  private val wayFields = (0 until nWays).map(way => FieldOf(new ErrorMetaEntry)(_.ways(way)))
 
   val s0_way_wen = Wire(Vec(nWays, Vec(writePorts, Bool())))
   val s0_way_waddr = Wire(Vec(nWays, Vec(writePorts, UInt(idxBits.W))))
@@ -217,6 +239,7 @@ class L1ErrorMetaArray(readPorts: Int, writePorts: Int, enableBypass: Boolean = 
   (io.read.zip(io.resp)).zipWithIndex.foreach {
     case ((read, resp), i) =>
       read.ready := true.B
+      val readEntry = entries.read(RegEnable(read.bits.idx, read.valid))
       (0 until nWays).map(way => {
         val read_way_bypass = WireInit(false.B)
         val bypass_data = Wire(new TLError())
@@ -236,10 +259,10 @@ class L1ErrorMetaArray(readPorts: Int, writePorts: Int, enableBypass: Boolean = 
           resp(way) := Mux(
             RegEnable(read_way_bypass, read.valid),
             RegEnable(bypass_data, read_way_bypass),
-            meta_array(RegEnable(read.bits.idx, read.valid))(way)
+            readEntry.ways(way)
           )
         } else {
-          resp(way) := meta_array(RegEnable(read.bits.idx, read.valid))(way)
+          resp(way) := readEntry.ways(way)
         }
       })
   }
@@ -256,7 +279,7 @@ class L1ErrorMetaArray(readPorts: Int, writePorts: Int, enableBypass: Boolean = 
           s1_way_waddr(way)(wport) := RegEnable(s0_way_waddr(way)(wport), s0_way_wen(way)(wport))
           s1_way_wdata(way)(wport) := RegEnable(s0_way_wdata(way)(wport), s0_way_wen(way)(wport))
           when (s1_way_wen(way)(wport)) {
-            meta_array(s1_way_waddr(way)(wport))(way) := s1_way_wdata(way)(wport)
+            entries.writeField(s1_way_waddr(way)(wport), wayFields(way), s1_way_wdata(way)(wport))
           }
       }
   }
@@ -266,18 +289,23 @@ class SourceMetaWriteReq(implicit p: Parameters) extends MetaReadReq {
   val source = UInt(L1PfSourceBits.W)
 }
 
-class L1PrefetchSourceArray(readPorts: Int, writePorts: Int)(implicit p: Parameters) extends DCacheModule {
+// Ways share the set index and reset; masks still update each way independently.
+class PrefetchSourceEntry(implicit p: Parameters) extends DCacheBundle {
+  val ways = Vec(nWays, UInt(L1PfSourceBits.W))
+}
+
+class L1PrefetchSourceArray(readPorts: Int, writePorts: Int)(implicit p: Parameters) extends DCacheModule with IntentionCallback {
   val io = IO(new Bundle() {
     val read = Vec(readPorts, Flipped(DecoupledIO(new MetaReadReq)))
     val resp = Output(Vec(readPorts, Vec(nWays, UInt(L1PfSourceBits.W))))
     val write = Vec(writePorts, Flipped(DecoupledIO(new SourceMetaWriteReq)))
   })
 
-  val meta_array = RegInit(
-    VecInit(Seq.fill(nSets)(
-      VecInit(Seq.fill(nWays)(0.U(L1PfSourceBits.W)))
-    ))
-  )
+  // A set is one physical entry: every read selects all ways together.
+  private val entries = Storage(new PrefetchSourceEntry, nSets,
+    Some(Seq.fill(nSets)((new PrefetchSourceEntry).Lit(
+      (0 until nWays).map(way => ((entry: PrefetchSourceEntry) => entry.ways(way) -> 0.U)): _*))))
+  private val wayFields = (0 until nWays).map(way => FieldOf(new PrefetchSourceEntry)(_.ways(way)))
 
   val s0_way_wen = Wire(Vec(nWays, Vec(writePorts, Bool())))
   val s1_way_wen = Wire(Vec(nWays, Vec(writePorts, Bool())))
@@ -287,6 +315,7 @@ class L1PrefetchSourceArray(readPorts: Int, writePorts: Int)(implicit p: Paramet
   (io.read.zip(io.resp)).zipWithIndex.foreach {
     case ((read, resp), i) =>
       read.ready := true.B
+      val readEntry = entries.read(RegEnable(read.bits.idx, read.valid))
       (0 until nWays).map(way => {
         val read_way_bypass = WireInit(false.B)
         val bypass_data = Wire(UInt(L1PfSourceBits.W))
@@ -300,7 +329,7 @@ class L1PrefetchSourceArray(readPorts: Int, writePorts: Int)(implicit p: Paramet
         resp(way) := Mux(
           RegEnable(read_way_bypass, read.valid),
           RegEnable(bypass_data, read_way_bypass),
-          meta_array(RegEnable(read.bits.idx, read.valid))(way)
+          readEntry.ways(way)
         )
       })
   }
@@ -315,7 +344,7 @@ class L1PrefetchSourceArray(readPorts: Int, writePorts: Int)(implicit p: Paramet
           s1_way_waddr(way)(wport) := RegEnable(write.bits.idx, s0_way_wen(way)(wport))
           s1_way_wdata(way)(wport) := RegEnable(write.bits.source, s0_way_wen(way)(wport))
           when (s1_way_wen(way)(wport)) {
-            meta_array(s1_way_waddr(way)(wport))(way) := s1_way_wdata(way)(wport)
+            entries.writeField(s1_way_waddr(way)(wport), wayFields(way), s1_way_wdata(way)(wport))
           }
       }
   }
