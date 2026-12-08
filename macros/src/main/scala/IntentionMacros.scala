@@ -32,12 +32,6 @@ object IntentionMacros {
 
   private def captured(c: blackbox.Context)(function: c.Tree): c.Tree = {
     import c.universe._
-    def unsupported(message: String): Tree =
-      q"throw new _root_.java.lang.IllegalArgumentException($message)"
-    val original = function match {
-      case f: Function if f.vparams.size == 1 => f
-      case _ => return unsupported("Storage automatic capture requires a literal one-argument lambda")
-    }
     val dataType = c.mirror.staticClass("chisel3.Data").toType
     val moduleClass = c.mirror.staticClass("chisel3.RawModule")
     val seqClass = typeOf[scala.collection.immutable.Seq[_]].typeSymbol
@@ -45,16 +39,39 @@ object IntentionMacros {
     // A module helper may hide IO reads. Rebind same-source helpers as local
     // definitions before finding free Data paths, preserving their arguments.
     val definitions = scala.collection.mutable.Map.empty[Symbol, DefDef]
+    val values = scala.collection.mutable.Map.empty[Symbol, Tree]
+    def valueSymbol(symbol: Symbol): Symbol =
+      if (symbol != NoSymbol && symbol.isMethod && symbol.asMethod.isAccessor)
+        symbol.asMethod.accessed else symbol
     val helpers = scala.collection.mutable.LinkedHashMap.empty[Symbol, (TermName, DefDef)]
     new Traverser {
       override def traverse(tree: Tree): Unit = {
         tree match {
           case d: DefDef if d.symbol != NoSymbol => definitions(d.symbol) = d
+          case v: ValDef if v.symbol != NoSymbol && !v.mods.hasFlag(Flag.MUTABLE) =>
+            values(valueSymbol(v.symbol)) = v.rhs
           case _ => ()
         }
         super.traverse(tree)
       }
     }.traverse(c.enclosingUnit.body)
+    def literal(tree: Tree, seen: Set[Symbol] = Set.empty): Option[Function] = tree match {
+      case f: Function if f.vparams.size == 1 => Some(f)
+      case Typed(value, _) => literal(value, seen)
+      case _: Ident | Select(_: This, _) =>
+        val symbol = valueSymbol(tree.symbol)
+        if (seen(symbol)) None else values.get(symbol).flatMap { value =>
+          literal(c.typecheck(value.duplicate), seen + symbol)
+        }
+      case _ => None
+    }
+    val original = literal(function).map(f => c.typecheck(f.duplicate).asInstanceOf[Function]).getOrElse {
+      // Opaque function values can still be closed over their explicit argument.
+      // Hardware captures in same-source stable lambdas are expanded above.
+      val argument = TermName(c.freshName("argument"))
+      val input = function.tpe.baseType(typeOf[Function1[_, _]].typeSymbol).typeArgs.head
+      c.typecheck(q"($argument: $input) => $function($argument)").asInstanceOf[Function]
+    }
     def findHelpers(tree: Tree): Vector[(Symbol, DefDef)] = {
       val found = scala.collection.mutable.LinkedHashMap.empty[Symbol, DefDef]
       new Traverser {

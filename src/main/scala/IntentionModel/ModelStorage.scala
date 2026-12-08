@@ -49,6 +49,7 @@ class ModelStorage[T <: Data](
   private val functionQueries = ArrayBuffer.empty[IntentionFunctionQueryBridge]
   private val batchReads = ArrayBuffer.empty[(ValueId, UInt)]
   private val connections = ArrayBuffer.empty[(Data, Data)]
+  private val constants = ArrayBuffer.empty[(UInt, BigInt)]
 
   private def source: SourceLoc = {
     val frame = Thread.currentThread().getStackTrace.find { f =>
@@ -63,9 +64,15 @@ class ModelStorage[T <: Data](
     require(Module.clock eq clock, "ModelStorage does not support per-operation clock overrides")
     require(Module.reset eq reset, "ModelStorage does not support per-operation reset overrides")
   }
-  private def capture(data: UInt, width: Int, tpe: IntentionType): ValueId = {
+  private def capture(data: UInt, width: Int, tpe: IntentionType, guarded: Boolean = false): ValueId = {
     val wire = Wire(UInt(width.W))
-    wire := data
+    // Capture the expression independently of the caller's when/switch scope.
+    // Registers consuming a query may sample it even when that scope is inactive.
+    if (guarded) wire := data
+    else data.litOption match {
+      case Some(value) => constants += wire -> value
+      case None => connections += wire -> data
+    }
     wires += wire
     builder.capture(wire, tpe)
   }
@@ -82,7 +89,7 @@ class ModelStorage[T <: Data](
     val value = readBridge match {
       case IntentionReadBridgeMode.PerRead =>
         val bridge = Module(new IntentionReadBridge(width, builder.id, builder.nextOp, path.nonEmpty))
-        bridge.io.index := index
+        connections += bridge.io.index -> builder.data(capturedIndex)
         reads += bridge
         bridge.io.value
       case IntentionReadBridgeMode.PerStorage =>
@@ -116,7 +123,7 @@ class ModelStorage[T <: Data](
     val normalized = Wire(prototype.cloneType)
     normalized := content
     val tpe = path.map(EntryLayout.field(layout, _)._1).getOrElse(layout.`type`)
-    val value = capture(normalized.asUInt, EntryLayout.width(tpe), tpe)
+    val value = capture(normalized.asUInt, EntryLayout.width(tpe), tpe, guarded = true)
     builder.write(guard, capturedIndex, value, path, location)
   }
   override final def write(index: UInt, content: T): Unit =
@@ -251,7 +258,7 @@ class ModelStorage[T <: Data](
     val normalized = Wire(prototype.cloneType)
     normalized := content
     val tpe = path.map(EntryLayout.field(layout, _)._1).getOrElse(layout.`type`)
-    val value = capture(normalized.asUInt, EntryLayout.width(tpe), tpe)
+    val value = capture(normalized.asUInt, EntryLayout.width(tpe), tpe, guarded = true)
     builder.camWrite(fid, guard, params, path, value, location)
   }
   override final def camWrite[P](f: (T, P) => Bool, param: P, content: T): Unit =
@@ -290,6 +297,7 @@ class ModelStorage[T <: Data](
       def toFirrtl: Annotation = IntentionWiringAnnotation(owner.name,
         wires.map(_.toTarget.ref).toVector, (reads.map(_.instanceName) ++ functionQueries.map(_.instanceName)).toVector,
         reads.map(_.io.index.toRelativeTarget(Some(owner))).toVector,
+        constants.map { case (sink, value) => sink.toRelativeTarget(Some(owner)) -> value }.toVector,
         connections.map { case (sink, src) =>
           sink.toRelativeTarget(Some(owner)) -> src.toRelativeTarget(Some(owner))
         }.toVector)

@@ -201,6 +201,7 @@ private[IntentionModel] final case class IntentionWiringAnnotation(
   wires: Vector[String],
   instances: Vector[String],
   defaults: Vector[ReferenceTarget],
+  constants: Vector[(ReferenceTarget, BigInt)],
   connections: Vector[(ReferenceTarget, ReferenceTarget)]
 ) extends NoTargetAnnotation with Unserializable
 
@@ -364,7 +365,7 @@ final class IntentionIRBuilder(
   }
 }
 
-/** Lift only explicitly annotated capture declarations, preserving guarded connects.
+/** Lift captured declarations and their dependencies, preserving guarded connects.
   * This runs on elaborated FIRRTL, before CIRCT; it never recognizes storage patterns.
   */
 class IntentionCapturePhase extends Phase {
@@ -400,15 +401,129 @@ class IntentionCapturePhase extends Phase {
         val captures = byModule(mod.name)
         val wires = captures.flatMap(_.wires).toSet
         val instances = captures.flatMap(_.instances).toSet
+        // Preserve shared expression nodes while exposing capture dependencies.
+        // Register updates and wire assignments retain their original guards.
+        val sources = scala.collection.mutable.Map.empty[String, Statement]
+        val names = scala.collection.mutable.Set.empty[String] ++ mod.ports.map(_.name)
+        val scopedNames = scala.collection.mutable.Set.empty[String]
+        def collectNodes(statement: Statement, scoped: Boolean): Unit = {
+          statement match {
+            case declaration: IsDeclaration =>
+              names += declaration.name
+              if (scoped) scopedNames += declaration.name
+            case _ => ()
+          }
+          statement match {
+            case node: DefNode => sources(node.name) = node
+            case register: DefRegister => sources(register.name) = register
+            case register: DefRegisterWithReset => sources(register.name) = register
+            case wire: DefWire => sources(wire.name) = wire
+            case instance: DefInstance => sources(instance.name) = instance
+            case condition: Conditionally =>
+              collectNodes(condition.conseq, true)
+              collectNodes(condition.alt, true)
+            case block: Block => block.stmts.foreach(collectNodes(_, scoped))
+            case _ => ()
+          }
+        }
+        collectNodes(mod.body, false)
+        val referencedDeclarations = scala.collection.mutable.ArrayBuffer.empty[String]
+        val requested = scala.collection.mutable.Set.empty[String]
+        def expose(expression: Expression): Expression = expression match {
+          case reference: Reference =>
+            if (sources.contains(reference.name) && requested.add(reference.name)) referencedDeclarations += reference.name
+            reference
+          case value: DoPrim => value.copy(args = value.args.map(expose))
+          case value: Mux => value.copy(cond = expose(value.cond),
+            tval = expose(value.tval), fval = expose(value.fval))
+          case value: ValidIf => value.copy(cond = expose(value.cond), value = expose(value.value))
+          case value: SubField => value.copy(expr = expose(value.expr))
+          case value: SubIndex => value.copy(expr = expose(value.expr))
+          case value: SubAccess => value.copy(expr = expose(value.expr), index = expose(value.index))
+          case other => other
+        }
+        val connections = captures.flatMap(_.connections).map { case (sink, source) =>
+          Connect(NoInfo, expression(sink, mod.name), expose(expression(source, mod.name)))
+        }
+        val liftedDeclarations = scala.collection.mutable.Map.empty[String, Statement]
+        var nextDeclaration = 0
+        while (nextDeclaration < referencedDeclarations.size) {
+          val name = referencedDeclarations(nextDeclaration)
+          nextDeclaration += 1
+          // Mark before inspecting reset/clock expressions, which may reference it.
+          liftedDeclarations(name) = sources(name)
+          liftedDeclarations(name) = sources(name) match {
+            case node: DefNode => node.copy(value = expose(node.value))
+            case register: DefRegister => register.copy(clock = expose(register.clock))
+            case register: DefRegisterWithReset => register.copy(clock = expose(register.clock),
+              reset = expose(register.reset), init = expose(register.init))
+            case wire: DefWire => wire
+            case instance: DefInstance => instance
+          }
+        }
+        def invalidateInputs(value: Expression, tpe: Type, input: Boolean): Vector[Statement] = tpe match {
+          case firrtl.ir.BundleType(fields) => fields.toVector.flatMap(field =>
+            invalidateInputs(SubField(value, field.name), field.tpe, input != (field.flip == Flip)))
+          case firrtl.ir.VectorType(element, size) => (0 until size).toVector.flatMap(index =>
+            invalidateInputs(SubIndex(value, index, element), element, input))
+          case _ => if (input) Vector(IsInvalid(NoInfo, value)) else Vector.empty
+        }
+        def instanceInvalid(instance: DefInstance, name: String, inputs: Boolean): Vector[Statement] =
+          circuits.head.circuit.modules.find(_.name == instance.module).get.ports.toVector.flatMap(port =>
+            invalidateInputs(SubField(Reference(name), port.name), port.tpe,
+              (port.direction == Input) == inputs))
+        def passive(tpe: Type): Type = tpe match {
+          case firrtl.ir.BundleType(fields) => firrtl.ir.BundleType(fields.map(field =>
+            field.copy(flip = Default, tpe = passive(field.tpe))))
+          case firrtl.ir.VectorType(element, size) => firrtl.ir.VectorType(passive(element), size)
+          case other => other
+        }
+        // Retain scoped initialization checks while exposing a declaration to the
+        // bridge. These unused wires are removed only after FIRRTL checks them.
+        val checks = liftedDeclarations.toVector.sortBy(_._1).collect {
+          case (name, _: DefWire) if scopedNames(name) && !wires(name) => name
+          case (name, _: DefInstance) if scopedNames(name) && !instances(name) => name
+        }.map { name =>
+          var check = s"_storage_scope_$name"
+          while (names(check)) check += "_"
+          names += check
+          name -> check
+        }.toMap
+        def checkedSink(value: Expression): Option[Expression] = value match {
+          case Reference(name, tpe) => checks.get(name).map(Reference(_, tpe))
+          case field: SubField => checkedSink(field.expr).map(value => field.copy(expr = value))
+          case index: SubIndex => checkedSink(index.expr).map(value => index.copy(expr = value))
+          case access: SubAccess => checkedSink(access.expr).map(value => access.copy(expr = value))
+          case _ => None
+        }
         val declarations = scala.collection.mutable.ArrayBuffer.empty[Statement]
         val foundWires = scala.collection.mutable.Set.empty[String]
         val foundInstances = scala.collection.mutable.Set.empty[String]
         def lift(s: Statement): Statement = s match {
+          case node: DefNode if liftedDeclarations.contains(node.name) =>
+            declarations += liftedDeclarations(node.name); EmptyStmt
+          case r: DefRegister if liftedDeclarations.contains(r.name) =>
+            declarations += liftedDeclarations(r.name); EmptyStmt
+          case r: DefRegisterWithReset if liftedDeclarations.contains(r.name) =>
+            declarations += liftedDeclarations(r.name); EmptyStmt
           case w: DefWire if wires(w.name) =>
             require(w.tpe.isInstanceOf[FirrtlUIntType], "storage capture wires must be packed UInt")
             declarations += w; foundWires += w.name; EmptyStmt
+          case w: DefWire if checks.contains(w.name) =>
+            declarations += w; w.copy(name = checks(w.name))
+          case w: DefWire if liftedDeclarations.contains(w.name) =>
+            declarations += w; EmptyStmt
           case i: DefInstance if instances(i.name) =>
             declarations += i; foundInstances += i.name; EmptyStmt
+          case i: DefInstance if checks.contains(i.name) =>
+            declarations += i
+            val ports = circuits.head.circuit.modules.find(_.name == i.module).get.ports
+            val tpe = firrtl.ir.BundleType(ports.map(port => Field(port.name, Default, passive(port.tpe))))
+            Block(Vector(DefWire(i.info, checks(i.name), tpe)) ++ instanceInvalid(i, checks(i.name), false))
+          case i: DefInstance if liftedDeclarations.contains(i.name) =>
+            declarations += i; EmptyStmt
+          case c: Connect => checkedSink(c.loc).fold[Statement](c)(sink => Block(Seq(c, c.copy(loc = sink))))
+          case i: IsInvalid => checkedSink(i.expr).fold[Statement](i)(sink => Block(Seq(i, i.copy(expr = sink))))
           case other => other.mapStmt(lift)
         }
         val body = lift(mod.body)
@@ -416,10 +531,15 @@ class IntentionCapturePhase extends Phase {
         val defaults = foundWires.toVector.sorted.map(name => ReferenceTarget(
           circuits.head.circuit.main, mod.name, Seq.empty, name, Seq.empty)) ++ captures.flatMap(_.defaults)
         val zero = defaults.map(t => Connect(NoInfo, expression(t, mod.name), UIntLiteral(0, IntWidth(1))))
-        val connections = captures.flatMap(_.connections).map { case (sink, source) =>
-          Connect(NoInfo, expression(sink, mod.name), expression(source, mod.name))
+        val invalid = liftedDeclarations.toVector.sortBy(_._1).flatMap {
+          case (_, wire: DefWire) if checks.contains(wire.name) => Vector(IsInvalid(NoInfo, Reference(wire.name)))
+          case (_, instance: DefInstance) if checks.contains(instance.name) => instanceInvalid(instance, instance.name, true)
+          case _ => Vector.empty
         }
-        mod.copy(body = Block(declarations.toVector ++ zero ++ Vector(body) ++ connections))
+        val constants = captures.flatMap(_.constants).map { case (sink, value) =>
+          Connect(NoInfo, expression(sink, mod.name), UIntLiteral(value, IntWidth(math.max(1, value.bitLength))))
+        }
+        mod.copy(body = Block(declarations.toVector ++ zero ++ invalid ++ Vector(body) ++ constants ++ connections))
       case other => other
     }
     val updated = circuits.head.copy(circuit = circuits.head.circuit.mapModule(module))
