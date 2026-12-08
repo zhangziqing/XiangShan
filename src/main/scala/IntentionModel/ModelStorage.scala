@@ -10,11 +10,11 @@ import circt.stage.FirtoolOption
 import firrtl.annotations.{Annotation, NoTargetAnnotation}
 import firrtl.options.{HasShellOptions, ShellOption, Unserializable}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Path, Paths, StandardCopyOption}
+import java.nio.file.{Files, Path, Paths}
 import scala.collection.immutable.ListMap
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
-import utils.QueueModel.{FieldOf, IntentionCallback, Storage}
+import utils.QueueModel.{FieldOf, IntentionCallback, Storage, IntentionFunctionCapture}
 
 /** Software implementation selected by the generation scope for Storage calls.
   * Bool and AsyncReset inputs are both sampled at the storage clock's rising edge.
@@ -25,9 +25,9 @@ import utils.QueueModel.{FieldOf, IntentionCallback, Storage}
   */
 class ModelStorage[T <: Data](
   gen: T, entries: Int, initContents: Option[Seq[T]] = None,
-  readBridge: StorageReadBridgeMode = StorageReadBridgeMode.PerRead
+  readBridge: IntentionReadBridgeMode = IntentionReadBridgeMode.PerRead
 )(
-  implicit session: StorageIRSession
+  implicit session: IntentionIRSession
 ) extends Storage[T](entries) {
   private val owner = Module.currentModule match {
     case Some(module: IntentionCallback) => module
@@ -36,18 +36,17 @@ class ModelStorage[T <: Data](
   private val clock = Module.clock
   private val reset = Module.reset
   require(entries > 0, "Storage capacity must be positive")
-  private val layout = StorageLayout.fromData(gen)
-  require(layout.totalWidth <= 64, "ModelStorage supports entries of at most 64 bits")
+  private val layout = EntryLayout.fromData(gen)
   private val initial: InitialState = initContents match {
     case None => UnspecifiedInitialState
     case Some(values) =>
       require(values.size == entries, "initial contents must describe every entry")
-      chisel3.StorageLiteral.initial(values, layout)
+      chisel3.IntentionLiteral.initial(values, layout)
   }
-  private val builder = new StorageIRBuilder(session.allocate(), entries, layout, initial)
+  private val builder = new IntentionIRBuilder(session.allocate(), entries, layout, initial)
   private val wires = ArrayBuffer.empty[UInt]
-  private val reads = ArrayBuffer.empty[StorageReadBridge]
-  private val functionQueries = ArrayBuffer.empty[StorageFunctionQueryBridge]
+  private val reads = ArrayBuffer.empty[IntentionReadBridge]
+  private val functionQueries = ArrayBuffer.empty[IntentionFunctionQueryBridge]
   private val batchReads = ArrayBuffer.empty[(ValueId, UInt)]
   private val connections = ArrayBuffer.empty[(Data, Data)]
 
@@ -64,7 +63,7 @@ class ModelStorage[T <: Data](
     require(Module.clock eq clock, "ModelStorage does not support per-operation clock overrides")
     require(Module.reset eq reset, "ModelStorage does not support per-operation reset overrides")
   }
-  private def capture(data: UInt, width: Int, tpe: StorageType): ValueId = {
+  private def capture(data: UInt, width: Int, tpe: IntentionType): ValueId = {
     val wire = Wire(UInt(width.W))
     wire := data
     wires += wire
@@ -78,13 +77,13 @@ class ModelStorage[T <: Data](
     context()
     val capturedIndex = address(index)
     val value = readBridge match {
-      case StorageReadBridgeMode.PerRead =>
-        val bridge = Module(new StorageReadBridge(layout.totalWidth, builder.id, builder.nextOp))
+      case IntentionReadBridgeMode.PerRead =>
+        val bridge = Module(new IntentionReadBridge(layout.width, builder.id, builder.nextOp))
         bridge.io.index := index
         reads += bridge
         bridge.io.value
-      case StorageReadBridgeMode.PerStorage =>
-        val result = Wire(UInt(layout.totalWidth.W))
+      case IntentionReadBridgeMode.PerStorage =>
+        val result = Wire(UInt(layout.width.W))
         wires += result
         batchReads += capturedIndex -> result
         result
@@ -116,14 +115,14 @@ class ModelStorage[T <: Data](
     val capturedIndex = address(index)
     val normalized = Wire(prototype.cloneType)
     normalized := content
-    val tpe = path.map(StorageLayout.field(layout, _)._1).getOrElse(layout.shape)
-    val value = capture(normalized.asUInt, StorageLayout.width(tpe), tpe)
+    val tpe = path.map(EntryLayout.field(layout, _)._1).getOrElse(layout.`type`)
+    val value = capture(normalized.asUInt, EntryLayout.width(tpe), tpe)
     builder.write(guard, capturedIndex, value, path, location)
   }
   override final def write(index: UInt, content: T): Unit =
     recordWrite(index, gen, content, None, source)
   override final def writeField[D <: Data](index: UInt, field: FieldOf[T, D], content: D): Unit =
-    recordWrite(index, field.select(gen.cloneType), content, Some(StorageLayout.path(field.path)), source)
+    recordWrite(index, field.select(gen.cloneType), content, Some(EntryLayout.path(field.path)), source)
 
   private def predicate[P](
     f: (T, P) => Bool, param: P, location: SourceLoc
@@ -132,8 +131,8 @@ class ModelStorage[T <: Data](
       val (fid, _) = builder.function(() => gen.cloneType, inputs.map(data => () => data.cloneType),
         (entry: T, args: Vector[Data]) => f(entry, rebuild(args)), None, location)
       val values = inputs.map { data =>
-        val paramLayout = StorageLayout.fromData(data)
-        capture(data.asUInt, paramLayout.totalWidth, paramLayout.shape)
+        val paramLayout = EntryLayout.fromData(data)
+        capture(data.asUInt, paramLayout.width, paramLayout.`type`)
       }
       (fid, values)
     }
@@ -153,11 +152,11 @@ class ModelStorage[T <: Data](
     }
   }
   private def queryFunction(
-    function: FunctionId, params: Vector[ValueId], types: Vector[StorageType],
+    function: FunctionId, params: Vector[ValueId], types: Vector[IntentionType],
     enabled: Option[ValueId] = None, checkOverflow: Boolean = false
   ): Vector[UInt] = {
-    val bridge = Module(new StorageFunctionQueryBridge(builder.id, builder.nextOp, function,
-      params.map(builder.data(_).getWidth), types.map(StorageLayout.width), checkOverflow))
+    val bridge = Module(new IntentionFunctionQueryBridge(builder.id, builder.nextOp, function,
+      params.map(builder.data(_).getWidth), types.map(EntryLayout.width), checkOverflow))
     functionQueries += bridge
     // Use the caller's clock, reset and when scope, just like RegStorage.camRead.
     if (checkOverflow) chisel3.assert(!bridge.io.overflow, "camRead hit count exceeds maxHits")
@@ -166,22 +165,31 @@ class ModelStorage[T <: Data](
     params.zipWithIndex.foreach { case (value, i) => connections += bridge.io.parameter(i) -> builder.data(value) }
     types.indices.map(bridge.io.value).toVector
   }
-  override final def update(f: T => T): Unit = {
+  private def capturedFunction[R <: Data](
+    captured: IntentionFunctionCapture[T, R], normalize: Option[() => R], location: SourceLoc
+  ): (FunctionId, Vector[ValueId], R) = {
+    val (fid, prototype) = builder.function(() => gen.cloneType,
+      captured.inputs.map(data => () => data.cloneType), captured.body, normalize, location)
+    val params = captured.inputs.map { data =>
+      val layout = EntryLayout.fromData(data)
+      capture(data.asUInt, layout.width, layout.`type`)
+    }
+    (fid, params, prototype)
+  }
+  override final def updateCaptured(f: T => T, captured: => IntentionFunctionCapture[T, T]): Unit = {
     context()
     val location = source
     val guard = capture(when.cond.asUInt, 1, UIntType(1))
-    val (fid, _) = builder.function(() => gen.cloneType, Vector.empty,
-      (entry: T, _: Vector[Data]) => f(entry), Some(() => gen.cloneType), location)
-    builder.update(guard, fid, location)
+    val (fid, params, _) = capturedFunction(captured, Some(() => gen.cloneType), location)
+    builder.update(guard, fid, params, location)
   }
-  override final def foreach[A <: Data](f: T => A): Seq[A] = {
+  override final def foreachCaptured[A <: Data](f: T => A, captured: => IntentionFunctionCapture[T, A]): Seq[A] = {
     context()
     val location = source
-    val (fid, prototype) = builder.function(() => gen.cloneType, Vector.empty,
-      (entry: T, _: Vector[Data]) => f(entry), None, location)
-    val tpe = StorageLayout.fromData(prototype).shape
-    val results = queryFunction(fid, Vector.empty, Vector.fill(entries)(tpe))
-    builder.foreach(fid, results.map(x => x: Data), tpe, location)
+    val (fid, params, prototype) = capturedFunction(captured, None, location)
+    val tpe = EntryLayout.fromData(prototype).`type`
+    val results = queryFunction(fid, params, Vector.fill(entries)(tpe))
+    builder.foreach(fid, params, results.map(x => x: Data), tpe, location)
     results.map(_.asTypeOf(prototype).readOnly)
   }
   private def camQuery[P](
@@ -195,7 +203,7 @@ class ModelStorage[T <: Data](
       case HitIndices => Vector.fill(entries)(UIntType(math.max(1, BigInt(entries).bitLength)))
       case ReadMatches(n) =>
         require(n > 0 && n <= entries, "camRead maxHits must be between 1 and entries")
-        Vector.fill(n)(Vector(layout.shape, UIntType(1))).flatten
+        Vector.fill(n)(Vector(layout.`type`, UIntType(1))).flatten
     }
     val active = enabled.map(e => capture(e.asUInt, 1, UIntType(1)))
     val results = queryFunction(fid, params, types, active, query.isInstanceOf[ReadMatches])
@@ -221,22 +229,22 @@ class ModelStorage[T <: Data](
     val guard = capture(when.cond.asUInt, 1, UIntType(1))
     val normalized = Wire(prototype.cloneType)
     normalized := content
-    val tpe = path.map(StorageLayout.field(layout, _)._1).getOrElse(layout.shape)
-    val value = capture(normalized.asUInt, StorageLayout.width(tpe), tpe)
+    val tpe = path.map(EntryLayout.field(layout, _)._1).getOrElse(layout.`type`)
+    val value = capture(normalized.asUInt, EntryLayout.width(tpe), tpe)
     builder.camWrite(fid, guard, params, path, value, location)
   }
   override final def camWrite[P](f: (T, P) => Bool, param: P, content: T): Unit =
     recordCamWrite(f, param, gen, content, None, source)
   override final def camWrite[P, D <: Data](f: (T, P) => Bool, param: P, field: FieldOf[T, D], content: D): Unit =
-    recordCamWrite(f, param, field.select(gen.cloneType), content, Some(StorageLayout.path(field.path)), source)
+    recordCamWrite(f, param, field.select(gen.cloneType), content, Some(EntryLayout.path(field.path)), source)
 
   owner.registerIntentionCallback(() => {
     val ports = builder.writes
     val widths = ports.map(port => builder.data(port.index).getWidth -> builder.data(port.value).getWidth)
-    val callbackInputs = StorageDPIEmitter.callbackOperands(builder.operations)
+    val callbackInputs = IntentionDPIEmitter.callbackOperands(builder.operations)
     val extraWidths = callbackInputs.map { case (name, value) => name -> builder.data(value).getWidth }
-    val cycle = Module(new StorageCycleBridge(builder.id, widths, initial != UnspecifiedInitialState,
-      extraWidths, StorageDPIEmitter.callbackGuards(builder.operations)))
+    val cycle = Module(new IntentionCycleBridge(builder.id, widths, initial != UnspecifiedInitialState,
+      extraWidths, IntentionDPIEmitter.callbackGuards(builder.operations)))
     callbackInputs.foreach { case (name, value) => connections += cycle.io.extra(name) -> builder.data(value) }
     cycle.io.clock := clock
     // Preserve the source reset type; only the co-sim bridge samples its level.
@@ -249,7 +257,7 @@ class ModelStorage[T <: Data](
     reads.foreach(r => connections += r.io.epoch -> cycle.io.epoch)
     functionQueries.foreach(r => connections += r.io.epoch -> cycle.io.epoch)
     if (batchReads.nonEmpty) {
-      val batch = Module(new StorageReadBatchBridge(layout.totalWidth, builder.id, batchReads.size))
+      val batch = Module(new IntentionReadBatchBridge(layout.width, builder.id, batchReads.size))
       connections += batch.io.epoch -> cycle.io.epoch
       batchReads.zipWithIndex.foreach { case ((index, result), i) =>
         connections ++= Seq(batch.io.index(i) -> builder.data(index), result -> batch.io.value(i))
@@ -257,7 +265,7 @@ class ModelStorage[T <: Data](
     }
     builder.closeCapture()
     annotate(new ChiselAnnotation {
-      def toFirrtl: Annotation = StorageWiringAnnotation(owner.name,
+      def toFirrtl: Annotation = IntentionWiringAnnotation(owner.name,
         wires.map(_.toTarget.ref).toVector, (reads.map(_.instanceName) ++ functionQueries.map(_.instanceName)).toVector,
         reads.map(_.io.index.toRelativeTarget(Some(owner))).toVector,
         connections.map { case (sink, src) =>
@@ -265,7 +273,7 @@ class ModelStorage[T <: Data](
         }.toVector)
     })
     annotate(new ChiselAnnotation {
-      def toFirrtl: Annotation = StoragePendingIRAnnotation(() => {
+      def toFirrtl: Annotation = IntentionPendingIRAnnotation(() => {
         val ir = builder.seal(owner.toAbsoluteTarget.serialize,
           SignalRef(clock.toAbsoluteTarget.serialize, UIntType(1)),
           ResetSpec(SignalRef(reset.toAbsoluteTarget.serialize, UIntType(1)),
@@ -277,37 +285,28 @@ class ModelStorage[T <: Data](
   })
 }
 
-sealed trait StorageReadBridgeMode
-object StorageReadBridgeMode {
-  case object PerRead extends StorageReadBridgeMode
-  case object PerStorage extends StorageReadBridgeMode
+sealed trait IntentionReadBridgeMode
+object IntentionReadBridgeMode {
+  case object PerRead extends IntentionReadBridgeMode
+  case object PerStorage extends IntentionReadBridgeMode
 }
 
 /** One pure current-state query per source read, independent of entry count. */
-class StorageReadBridge(width: Int, storageId: StorageId, opId: OpId)
+class IntentionReadBridge(width: Int, storageId: IntentionId, opId: OpId)
   extends BlackBox with HasBlackBoxInline {
-  require(width > 0 && width <= 64, "DPI read width must be in 1..64")
-  override def desiredName: String = s"StorageReadBridge_${storageId.value}_${opId.value}"
+  require(width > 0, "DPI read width must be positive")
+  private val bridge = IntentionFunctionCompiler.bridge(ujson.Obj(
+    "kind" -> "read", "storage" -> storageId.value, "op" -> opId.value, "width" -> width))
+  override def desiredName: String = bridge.name
   val io = IO(new Bundle {
     val epoch = Input(Bool())
     val index = Input(UInt(64.W))
     val value = Output(UInt(width.W))
   })
-  setInline(s"$desiredName.sv",
-    s"""module $desiredName(
-       |  input epoch, input [63:0] index,
-       |  output logic [${width - 1}:0] value
-       |);
-       |  import "DPI-C" function longint unsigned ${StorageDPIEmitter.readName(storageId)}(
-       |    input longint unsigned index, input bit epoch);
-       |  always_comb begin
-       |    value = $width'(${StorageDPIEmitter.readName(storageId)}(index, epoch));
-       |  end
-       |endmodule
-       |""".stripMargin)
+  setInline(s"$desiredName.sv", bridge.source)
 }
 
-private[IntentionModel] class StorageReadBatchIO(width: Int, count: Int) extends Record {
+private[IntentionModel] class IntentionReadBatchIO(width: Int, count: Int) extends Record {
   val elements = ListMap((Seq("epoch" -> Input(Bool())) ++ (0 until count).flatMap(i => Seq(
     s"index_$i" -> Input(UInt(64.W)), s"value_$i" -> Output(UInt(width.W))
   ))): _*)
@@ -317,32 +316,18 @@ private[IntentionModel] class StorageReadBatchIO(width: Int, count: Int) extends
 }
 
 /** All read sites share one query boundary. Any address change refreshes every port. */
-private[IntentionModel] class StorageReadBatchBridge(width: Int, storageId: StorageId, count: Int)
+private[IntentionModel] class IntentionReadBatchBridge(width: Int, storageId: IntentionId, count: Int)
   extends BlackBox with HasBlackBoxInline {
-  require(width > 0 && width <= 64, "DPI read width must be in 1..64")
+  require(width > 0, "DPI read width must be positive")
   require(count > 0, "A batch read bridge requires at least one read")
-  override def desiredName: String = s"StorageReadBatchBridge_${storageId.value}"
-  val io = IO(new StorageReadBatchIO(width, count))
-  private val ports = (0 until count).map(i =>
-    s", input [63:0] index_$i, output logic [${width - 1}:0] value_$i").mkString
-  private val args = (0 until count).map(i =>
-    s", input longint unsigned index_$i, output longint unsigned bits_$i").mkString
-  private val words = (0 until count).map(i => s"longint unsigned bits_$i;").mkString("\n")
-  private val inputs = (0 until count).map(i => s", index_$i, bits_$i").mkString
-  private val outputs = (0 until count).map(i => s"value_$i = bits_$i[${width - 1}:0];").mkString("\n")
-  setInline(s"$desiredName.sv",
-    s"""module $desiredName(input epoch$ports);
-       |  import "DPI-C" function void ${StorageDPIEmitter.readBatchName(storageId)}(input bit epoch$args);
-       |  $words
-       |  always_comb begin
-       |    ${StorageDPIEmitter.readBatchName(storageId)}(epoch$inputs);
-       |    $outputs
-       |  end
-       |endmodule
-       |""".stripMargin)
+  private val bridge = IntentionFunctionCompiler.bridge(ujson.Obj(
+    "kind" -> "batch", "storage" -> storageId.value, "width" -> width, "count" -> count))
+  override def desiredName: String = bridge.name
+  val io = IO(new IntentionReadBatchIO(width, count))
+  setInline(s"$desiredName.sv", bridge.source)
 }
 
-class StorageCycleIO(widths: Vector[(Int, Int)], extras: Vector[(String, Int)] = Vector.empty) extends Record {
+class IntentionCycleIO(widths: Vector[(Int, Int)], extras: Vector[(String, Int)] = Vector.empty) extends Record {
   val elements = ListMap((Seq(
     "clock" -> Input(Clock()), "reset" -> Input(Bool()),
     "epoch" -> Output(Bool())
@@ -362,69 +347,44 @@ class StorageCycleIO(widths: Vector[(Int, Int)], extras: Vector[(String, Int)] =
   * Reads using the old epoch remain stable until downstream registers sample.
   * Reset is sampled only at a clock edge, even when its source is asynchronous.
   */
-class StorageCycleBridge(
-  storageId: StorageId, widths: Vector[(Int, Int)], initialized: Boolean,
+class IntentionCycleBridge(
+  storageId: IntentionId, widths: Vector[(Int, Int)], initialized: Boolean,
   extras: Vector[(String, Int)] = Vector.empty, extraGuards: Vector[String] = Vector.empty
 )
   extends BlackBox with HasBlackBoxInline {
-  override def desiredName: String = s"StorageCycleBridge_${storageId.value}"
-  val io = IO(new StorageCycleIO(widths, extras))
-  private val arguments = StorageDPIEmitter.cycleArguments(widths, extras)
-  private val args = arguments.map { case (name, width) =>
-    val tpe = if (width == 1) "bit" else "longint unsigned"
-    s", input $tpe $name"
-  }.mkString
-  private val inputs = arguments.map { case (name, width) =>
-    if (width == 1) s", $name" else s", 64'($name)"
-  }.mkString
-  private val active = {
-    val events = (if (initialized) Seq("reset") else Seq.empty) ++ widths.indices.map(i => s"guard_$i") ++ extraGuards
-    if (events.isEmpty) "1'b0" else events.mkString(" || ")
-  }
-  private val svPorts = arguments.tail.map { case (name, width) =>
-    if (width == 1) s", input $name" else s", input [${width - 1}:0] $name"
-  }.mkString
-  setInline(s"$desiredName.sv",
-    s"""module $desiredName(
-       |  input clock, input reset,
-       |  output bit epoch$svPorts
-       |);
-       |  import "DPI-C" function void ${StorageDPIEmitter.cycleName(storageId)}(input bit epoch$args);
-       |  initial begin
-       |    epoch = 0;
-       |  end
-       |  always @(posedge clock) begin
-       |    if ($active) begin
-       |      ${StorageDPIEmitter.cycleName(storageId)}(epoch$inputs);
-       |      epoch <= ~epoch;
-       |    end
-       |  end
-       |endmodule
-       |""".stripMargin)
+  private val arguments = IntentionDPIEmitter.cyclePins(widths, extras)
+  private val guards = (if (initialized) Vector("reset") else Vector.empty) ++
+    widths.indices.map(i => s"guard_$i") ++ extraGuards
+  private val bridge = IntentionFunctionCompiler.bridge(ujson.Obj(
+    "kind" -> "cycle", "storage" -> storageId.value,
+    "ports" -> ujson.Arr.from(arguments.map { case (name, width) => ujson.Obj("name" -> name, "width" -> width) }),
+    "guards" -> ujson.Arr.from(guards)))
+  override def desiredName: String = bridge.name
+  val io = IO(new IntentionCycleIO(widths, extras))
+  setInline(s"$desiredName.sv", bridge.source)
 }
 
-/** C++ consumes only sealed descriptors; SV/C signatures share this emitter. */
-object StorageDPIEmitter {
-  def readName(id: StorageId): String = s"intention_storage_read_${id.value}"
-  def readBatchName(id: StorageId): String = s"intention_storage_read_batch_${id.value}"
-  def cycleName(id: StorageId): String = s"intention_storage_cycle_${id.value}"
+/** Bind captured source operands and submit sealed descriptors to CIRCT. */
+object IntentionDPIEmitter {
 
-  /** Keep the direct DPI argument order and widths identical in SV and C++. */
-  private[IntentionModel] def cycleArguments(
+  /** Declare named logical pins; CIRCT prepares the positional DPI signature. */
+  private[IntentionModel] def cyclePins(
     writes: Vector[(Int, Int)], extras: Vector[(String, Int)]
   ): Vector[(String, Int)] = {
     val arguments = Vector("reset" -> 1) ++ writes.zipWithIndex.flatMap { case ((index, value), i) =>
       Vector(s"guard_$i" -> 1, s"index_$i" -> index, s"value_$i" -> value)
     } ++ extras
     require(arguments.map(_._1).distinct.size == arguments.size, "duplicate cycle argument")
-    require(arguments.forall { case (_, width) => width > 0 && width <= 64 },
-      "cycle operand width must be in 1..64")
+    require(arguments.forall { case (_, width) => width > 0 },
+      "cycle operand width must be positive")
     arguments
   }
 
-  private[IntentionModel] def callbackOperands(operations: Vector[StorageOp]): Vector[(String, ValueId)] =
+  private[IntentionModel] def callbackOperands(operations: Vector[IntentionOperation]): Vector[(String, ValueId)] =
     operations.flatMap {
-      case UpdateOp(id, _, guard, _, _) => Vector(s"function_guard_${id.value}" -> guard.value)
+      case UpdateOp(id, _, guard, _, params, _) =>
+        Vector(s"function_guard_${id.value}" -> guard.value) ++
+          params.zipWithIndex.map { case (p, i) => s"function_parameter_${id.value}_$i" -> p.value }
       case CamWriteOp(id, _, guard, _, params, _, value, _) =>
         Vector(s"function_guard_${id.value}" -> guard.value) ++
           params.zipWithIndex.map { case (p, i) => s"function_parameter_${id.value}_$i" -> p.value } :+
@@ -432,177 +392,51 @@ object StorageDPIEmitter {
       case _ => Vector.empty
     }
 
-  private[IntentionModel] def callbackGuards(operations: Vector[StorageOp]): Vector[String] = operations.collect {
+  private[IntentionModel] def callbackGuards(operations: Vector[IntentionOperation]): Vector[String] = operations.collect {
     case op: UpdateOp => s"function_guard_${op.id.value}"
     case op: CamWriteOp => s"function_guard_${op.id.value}"
   }
 
-  def writeSpecs(ir: StorageIR): Vector[(Int, Int, Int)] = ir.operations.collect {
-    case WriteOp(id, _, _, _, _, _) => (id.value, 0, ir.entry.totalWidth)
-    case WriteFieldOp(id, _, _, _, path, _, _) =>
-      val (_, offset, width) = StorageLayout.field(ir.entry, path)
-      (id.value, offset, width)
-  }
+  def cpp(models: Vector[IntentionIR]): String =
+    IntentionFunctionArtifacts.compile(models).files.toMap.apply("storage_dpi.cpp")
 
-  def cpp(models: Vector[StorageIR]): String = {
-    cpp(models, StorageFunctionArtifacts.compile(models))
-  }
-
-  private[IntentionModel] def cpp(models: Vector[StorageIR], compiled: Vector[StorageCompiledFunction]): String = {
-    require(models.map(_.id).distinct.size == models.size, "duplicate storage ID in executable")
-    val ordered = models.sortBy(_.id.value)
-    val functions = compiled.map(c => c.definition.id -> c).toMap
-    val functionInclude = if (compiled.nonEmpty) "#include \"storage_functions.hpp\"" else ""
-    def u(bits: BigInt): String = s"UINT64_C(0x${bits.toString(16)})"
-    val storageModels = ordered.map { ir =>
-      require(ir.entry.totalWidth <= 64, "DPI entry width must be at most 64 bits")
-      require(ir.reset.synchronous && ir.reset.activeHigh, "DPI requires clock-sampled active-high reset semantics")
-      val shape = (Vector(ir.entries) ++ ir.entry.leaves.map(_.width)).mkString(", ")
-      s"""using Model_${ir.id.value} = intention::StorageModel<$shape>;
-         |static std::array<Model_${ir.id.value}, 2> storage_${ir.id.value};""".stripMargin
-    }.mkString("\n")
-    val readFunctions = ordered.filter(_.operations.exists(_.isInstanceOf[ReadOp])).map { ir =>
-      s"""extern "C" unsigned long long ${readName(ir.id)}(unsigned long long index, svBit epoch) {
-         |  return storage_${ir.id.value}[epoch != 0].read(index);
-         |}""".stripMargin
-    }.mkString("\n")
-    val readBatches = ordered.flatMap { ir =>
-      val reads = ir.operations.collect { case r: ReadOp => r }
-      if (reads.isEmpty) None else {
-        val types = ir.values.map(v => v.id -> v.tpe).toMap
-        reads.foreach(r => require(StorageLayout.width(types(r.index.value)) <= 64, "index exceeds 64 bits"))
-        val args = reads.indices.map(i =>
-          s", unsigned long long index_$i, unsigned long long *value_$i").mkString
-        val outputs = reads.indices.map(i => s"*value_$i = storage_${ir.id.value}[epoch != 0].read(index_$i);").mkString("\n")
-        Some(s"""extern "C" void ${readBatchName(ir.id)}(svBit epoch$args) {
-                |  $outputs
-                |}""".stripMargin)
-      }
-    }.mkString("\n")
-    val cycleFunctions = ordered.map { ir =>
-      val specs = writeSpecs(ir)
-      val types = ir.values.map(v => v.id -> v.tpe).toMap
-      def width(id: ValueId): Int = StorageLayout.width(types(id))
-      val writeWidths = ir.operations.collect {
-        case WriteOp(_, _, _, index, value, _) => width(index.value) -> width(value.value)
-        case WriteFieldOp(_, _, _, index, _, value, _) => width(index.value) -> width(value.value)
-      }
-      val extras = callbackOperands(ir.operations).map { case (name, value) => name -> width(value) }
-      val args = cycleArguments(writeWidths, extras).map { case (name, width) =>
-        val tpe = if (width == 1) "svBit" else "unsigned long long"
-        s", $tpe $name"
-      }.mkString
-      // Reset overrides ordered writes only for the explicitly initialized fields.
-      val resetWrites = ir.initial match {
-        case FieldInitialState(entries) => entries.zipWithIndex.flatMap { case (fields, index) =>
-          fields.map { field =>
-            val (_, offset, width) = StorageLayout.field(ir.entry, field.path)
-            s"next.write<$offset, $width>(true, $index, ${u(field.value)});"
-          }
-        }
-        case UnspecifiedInitialState => Vector.empty
-      }
-      val reset = if (resetWrites.isEmpty) "(void)reset;" else
-        s"if (reset != 0) {\n${resetWrites.mkString("\n")}\n}"
-      val writeIndices = specs.zipWithIndex.map { case ((id, offset, width), i) => id -> (i, offset, width) }.toMap
-      val writes = ir.operations.flatMap {
-        case op if writeIndices.contains(op.id.value) =>
-          val (i, offset, width) = writeIndices(op.id.value)
-          Some(s"next.write<$offset, $width>(guard_$i != 0, index_$i, value_$i);")
-        case op: UpdateOp => Some(s"next.update(current, function_guard_${op.id.value} != 0, ${StorageFunctionCpp.callable(functions(op.transform))});")
-        case op: CamWriteOp =>
-          val (_, offset, width) = op.fieldPath.map(StorageLayout.field(ir.entry, _)).getOrElse((ir.entry.shape, 0, ir.entry.totalWidth))
-          val params = op.params.indices.map(i => s", function_parameter_${op.id.value}_$i").mkString
-          val name = StorageFunctionCpp.callable(functions(op.predicate))
-          Some(s"next.camWrite<$offset, $width>(current, function_guard_${op.id.value} != 0, function_value_${op.id.value}, $name$params);")
-        case _ => None
-      }.mkString("\n")
-      s"""extern "C" void ${cycleName(ir.id)}(svBit epoch$args) {
-         |  auto &next = storage_${ir.id.value}[epoch == 0];
-         |  const auto &current = storage_${ir.id.value}[epoch != 0];
-         |  next = current;
-         |  $writes
-         |  $reset
-         |}""".stripMargin
-    }.mkString("\n")
-    s"""// Generated from storage IR. Do not edit.
-       |// Reset levels are sampled on each storage clock's rising edge.
-       |#include "storage.hpp"
-       |#include "svdpi.h"
-       |$functionInclude
-       |$storageModels
-       |$readFunctions
-       |$readBatches
-       |${ordered.map(ir => StorageFunctionQueries.cpp(ir)).mkString("\n")}
-       |$cycleFunctions
-       |""".stripMargin
-  }
-
-  def functionDefinitions(models: Vector[StorageIR]): Vector[StorageFunctionDef] = {
-    models.flatMap(_.functions).groupBy(_.id).toVector.sortBy(_._1.value).map { case (_, definitions) =>
-      require(definitions.distinct.size == 1, "conflicting global function ID")
-      definitions.head
-    }
-  }
-
-  def emit(models: Vector[StorageIR], directory: Path): Unit = {
-    val compiled = StorageFunctionArtifacts.compile(models)
-    val source = cpp(models, compiled)
-    StorageFunctionArtifacts.emit(compiled, directory)
-    Files.createDirectories(directory)
-    val stale = Files.newDirectoryStream(directory, "storage-*.json")
-    try {
-      val keep = models.map(ir => s"storage-${ir.id.value}.json").toSet
-      val iterator = stale.iterator()
-      while (iterator.hasNext) {
-        val file = iterator.next()
-        if (!keep(file.getFileName.toString)) {
-          val id = StorageIRJson.readId(new String(Files.readAllBytes(file), UTF_8))
-          require(file.getFileName.toString == s"storage-${id.value}.json", "unexpected descriptor filename")
-          Files.delete(file)
-        }
-      }
-    } finally stale.close()
-    models.foreach(ir => Files.write(directory.resolve(s"storage-${ir.id.value}.json"),
-      StorageIRJson.encode(ir).getBytes(UTF_8)))
-    Files.write(directory.resolve("storage_dpi.cpp"), source.getBytes(UTF_8))
-  }
+  def emit(models: Vector[IntentionIR], directory: Path): Unit =
+    IntentionFunctionArtifacts.emit(IntentionFunctionArtifacts.compile(models), directory)
 }
 
 /** Validate generated artifacts or regenerate C++ from saved JSON descriptors. */
-object StorageDescriptorMain {
+object IntentionDescriptorMain {
   def main(args: Array[String]): Unit = {
     require(args.length == 2 && Set("--check", "--emit")(args(0)),
-      "Usage: StorageDescriptorMain (--check|--emit) <generated-src-directory>")
+      "Usage: IntentionDescriptorMain (--check|--emit) <generated-src-directory>")
     val directory = Paths.get(args(1))
     val stream = Files.newDirectoryStream(directory, "storage-*.json")
     val files = try stream.iterator().asScala.toVector.sortBy(_.getFileName.toString) finally stream.close()
-    val decoded = files.map(file => file -> StorageIRJson.decode(new String(Files.readAllBytes(file), UTF_8)))
-    decoded.foreach { case (file, model) =>
-      require(file.getFileName.toString == s"storage-${model.id.value}.json", "descriptor filename/ID mismatch")
+    val descriptors = files.map { file =>
+      val text = new String(Files.readAllBytes(file), UTF_8)
+      val id = IntentionIRJson.readId(text)
+      require(file.getFileName.toString == s"storage-${id.value}.json", "descriptor filename/ID mismatch")
+      ujson.read(text)
     }
-    val models = decoded.map(_._2).sortBy(_.id.value)
-    val source = directory.resolve("storage_dpi.cpp")
-    if (args(0) == "--check") {
-      val compiled = StorageFunctionArtifacts.compile(models)
-      require(new String(Files.readAllBytes(source), UTF_8) == StorageDPIEmitter.cpp(models, compiled),
-        "generated Storage DPI C++ is stale")
-      StorageFunctionArtifacts.check(compiled, directory)
-      println(s"Validated ${models.size} storage descriptors, generated DPI C++ and function artifacts")
-    } else {
-      StorageDPIEmitter.emit(models, directory)
-      println(s"Generated DPI C++ from ${models.size} storage descriptors")
-    }
+    val compiled = IntentionFunctionArtifacts.compileDescriptors(ujson.Arr.from(descriptors))
+    if (args(0) == "--check") IntentionFunctionArtifacts.check(compiled, directory)
+    else IntentionFunctionArtifacts.emit(compiled, directory)
+    println(s"${if (args(0) == "--check") "Validated" else "Generated"} CIRCT artifacts for ${descriptors.size} storages")
   }
 }
 
-sealed trait StorageBackend
-object StorageBackend {
-  case object RTL extends StorageBackend
-  /** Clock-sampled reset semantics; accepts Bool and AsyncReset source signals. */
-  final case class CoSim(readBridge: StorageReadBridgeMode = StorageReadBridgeMode.PerRead) extends StorageBackend
+/** Compatibility entry point for saved descriptor artifacts. */
+object StorageDescriptorMain {
+  def main(args: Array[String]): Unit = IntentionDescriptorMain.main(args)
+}
 
-  def parse(value: String): StorageBackend = value match {
+sealed trait IntentionBackend
+object IntentionBackend {
+  case object RTL extends IntentionBackend
+  /** Clock-sampled reset semantics; accepts Bool and AsyncReset source signals. */
+  final case class CoSim(readBridge: IntentionReadBridgeMode = IntentionReadBridgeMode.PerRead) extends IntentionBackend
+
+  def parse(value: String): IntentionBackend = value match {
     case "rtl" => RTL
     case "cosim" => CoSim()
     case _ => throw new IllegalArgumentException("Storage backend must be rtl or cosim")
@@ -610,34 +444,30 @@ object StorageBackend {
 }
 
 /** One option for all Storage declarations in an elaboration. */
-final case class StorageBackendAnnotation(
-  backend: StorageBackend,
-  runtimeHeader: String = "src/test/scala/csrc/storage/storage.hpp"
+final case class IntentionBackendAnnotation(
+  backend: IntentionBackend
 ) extends NoTargetAnnotation with Unserializable
 
-object StorageBackendAnnotation extends HasShellOptions {
+object IntentionBackendAnnotation extends HasShellOptions {
   val options = Seq(new ShellOption[String](
     longOption = "storage-backend",
-    toAnnotationSeq = value => Seq(StorageBackendAnnotation(StorageBackend.parse(value))),
+    toAnnotationSeq = value => Seq(IntentionBackendAnnotation(IntentionBackend.parse(value))),
     helpText = "Select the backend for every Storage declaration (default: rtl)",
     helpValueName = Some("rtl|cosim")
   ))
 }
 
-object StorageModelStage {
-  private val defaultRuntime = Paths.get("src/test/scala/csrc/storage/storage.hpp")
-
+object IntentionModelStage {
   /** Generate the same module source for either target. The stage owns the
     * backend scope, session, instance IDs and software artifact emission.
     */
   def emit(
     generator: () => RawModule,
     buildDirectory: Path,
-    backend: StorageBackend = StorageBackend.RTL,
-    runtimeHeader: Path = defaultRuntime
-  ): Vector[StorageIR] = {
+    backend: IntentionBackend = IntentionBackend.RTL
+  ): Vector[IntentionIR] = {
     val build = buildDirectory.toAbsolutePath.normalize()
-    withBackend(StorageBackendAnnotation(backend, runtimeHeader.toString), build) { session =>
+    withBackend(IntentionBackendAnnotation(backend), build) { session =>
       (new top.XiangShanStage).execute(
         Array("--target", "systemverilog", "--target-dir", build.toString),
         Seq(ChiselGeneratorAnnotation(generator), FirtoolOption("--split-verilog"),
@@ -646,29 +476,26 @@ object StorageModelStage {
     }
   }
 
-  private[IntentionModel] def artifacts(models: Vector[StorageIR], build: Path, runtimeHeader: Path): Unit = {
+  private[IntentionModel] def artifacts(models: Vector[IntentionIR], build: Path): Unit = {
     val generated = build.resolve("generated-src")
-    StorageDPIEmitter.emit(models, generated)
-    Files.copy(runtimeHeader, generated.resolve("storage.hpp"), StandardCopyOption.REPLACE_EXISTING)
+    IntentionDPIEmitter.emit(models, generated)
   }
 
   /** Called around the complete stage pipeline so conversion seals the same
     * session that allocated all nested storage instances.
     */
-  def withBackend[A](option: StorageBackendAnnotation, build: Path)(generate: StorageIRSession => A): A = {
-    val session = new StorageIRSession
+  def withBackend[A](option: IntentionBackendAnnotation, build: Path)(generate: IntentionIRSession => A): A = {
+    val session = new IntentionIRSession
     val implementation = option.backend match {
-      case StorageBackend.RTL => Storage.RTL
-      case StorageBackend.CoSim(readBridge) =>
-        require(Files.isRegularFile(Paths.get(option.runtimeHeader)),
-          s"Storage runtime header is missing: ${option.runtimeHeader}")
+      case IntentionBackend.RTL => Storage.RTL
+      case IntentionBackend.CoSim(readBridge) =>
         new Storage.Backend {
           def apply[T <: Data](gen: T, entries: Int, initial: Option[Seq[T]]): Storage[T] =
             new ModelStorage(gen, entries, initial, readBridge)(session)
         }
     }
     val result = Storage.withBackend(implementation)(generate(session))
-    if (option.backend != StorageBackend.RTL) artifacts(session.models, build, Paths.get(option.runtimeHeader))
+    if (option.backend != IntentionBackend.RTL) artifacts(session.models, build)
     result
   }
 }

@@ -4,6 +4,7 @@ package utils.QueueModel
 import chisel3._
 import chisel3.Data._
 import chisel3.util.{Mux1H, PopCount, log2Ceil}
+import scala.language.experimental.macros
 import scala.util.DynamicVariable
 
 /** Physical-entry access contract, independent of queue membership. */
@@ -45,7 +46,10 @@ abstract class Storage[T <: Data](val entries: Int) {
     content: D
   ): Unit
 
-  def update(f: T => T): Unit
+  final def update(f: T => T): Unit = macro xiangshan.macros.IntentionMacros.update[T]
+
+  /** Backend dispatch keeps the original RTL callback and lazily closes model functions. */
+  def updateCaptured(f: T => T, captured: => IntentionFunctionCapture[T, T]): Unit
 
   /** Transforms only the selected field from its read-only current value.
     * The D => D contract fixes the read/write range in the frontend.
@@ -57,7 +61,9 @@ abstract class Storage[T <: Data](val entries: Int) {
   /** Maps each read-only current entry to one result in physical index order.
     * The result has `entries` elements; pending writes are not forwarded.
     */
-  def foreach[A <: Data](f: T => A): Seq[A]
+  final def foreach[A <: Data](f: T => A): Seq[A] = macro xiangshan.macros.IntentionMacros.foreach[T, A]
+
+  def foreachCaptured[A <: Data](f: T => A, captured: => IntentionFunctionCapture[T, A]): Seq[A]
 
   /** Maps only the selected read-only field, fixing the input range in the frontend.
     * Returns one result per physical entry in index order, without write forwarding.
@@ -204,7 +210,7 @@ class RegStorage[T <: Data](
       when(f(contents(slot).readOnly, param)) { field.select(contents(slot)) := content }
     }
 
-  override final def update(f: T => T): Unit =
+  override final def updateCaptured(f: T => T, captured: => IntentionFunctionCapture[T, T]): Unit =
     contents.foreach(entry => entry := f(entry.readOnly))
 
   override final def updateField[D <: Data](field: FieldOf[T, D], f: D => D): Unit =
@@ -213,7 +219,7 @@ class RegStorage[T <: Data](
       member := f(member.readOnly)
     }
 
-  override final def foreach[A <: Data](f: T => A): Seq[A] =
+  override final def foreachCaptured[A <: Data](f: T => A, captured: => IntentionFunctionCapture[T, A]): Seq[A] =
     contents.toSeq.map(entry => f(entry.readOnly))
 
   override final def foreachField[D <: Data, A <: Data](field: FieldOf[T, D], f: D => A): Seq[A] =
