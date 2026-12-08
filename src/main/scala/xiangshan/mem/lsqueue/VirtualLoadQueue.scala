@@ -242,13 +242,18 @@ class VirtualLoadQueue(implicit p: Parameters) extends XSModule
   })
 
   // vector commit or replay
+  val vecCommitArgs = (
+    VecInit(io.vecCommit.map(_.valid)),
+    VecInit(io.vecCommit.map(_.bits.robidx)),
+    VecInit(io.vecCommit.map(_.bits.uopidx)))
   entries.camWrite(
-    (entry: VirtualLoadQueueEntry, feedback: Vec[Valid[FeedbackToLsqIO]]) => {
-      val matches = feedback.map(cmt =>
-        cmt.valid && entry.robIdx === cmt.bits.robidx && entry.uopIdx === cmt.bits.uopidx)
+    (entry: VirtualLoadQueueEntry, args: (Vec[Bool], Vec[RobPtr], Vec[UInt])) => {
+      val (valid, robIdx, uopIdx) = args
+      val matches = valid.indices.map(i =>
+        valid(i) && entry.robIdx === robIdx(i) && entry.uopIdx === uopIdx(i))
       entry.allocated && entry.isvec && matches.reduce(_ || _)
     },
-    io.vecCommit, committedField, true.B)
+    vecCommitArgs, committedField, true.B)
 
   // misprediction recovery / exception redirect
   // invalidate lq term using robIdx
@@ -309,14 +314,15 @@ class VirtualLoadQueue(implicit p: Parameters) extends XSModule
     XSDebug(false, !flag, " ") // otherwise
   }
 
-  val vecValidVec = WireInit(VecInit(entries.foreach { entry =>
-    val vecValid = entry.allocated && entry.isvec
-    PrintFlag(entry.allocated, "a")
-    PrintFlag(entry.allocated && entry.committed, "c")
-    PrintFlag(vecValid, "v")
-    XSDebug(false, true.B, "\n")
-    vecValid
-  }))
+  val vecValidVec = VecInit(entries.foreach(entry => entry.allocated && entry.isvec))
+  if (p(LogUtilsOptionsKey).enableDebug && !p(LogUtilsOptionsKey).fpgaPlatform) {
+    for (slot <- 0 until VirtualLoadQueueSize) {
+      PrintFlag(entryStatus(slot)(1), "a")
+      PrintFlag(entryStatus(slot)(0), "c")
+      PrintFlag(vecValidVec(slot), "v")
+      XSDebug(false, true.B, "\n")
+    }
+  }
   QueuePerf(VirtualLoadQueueSize, PopCount(vecValidVec), !allowEnqueue)
   // end
 }
