@@ -93,6 +93,8 @@ class VirtualLoadQueue(implicit p: Parameters) extends XSModule
   private val committedField = FieldOf(new VirtualLoadQueueEntry)(_.committed)
   private val debugMmioField = FieldOf(new VirtualLoadQueueEntry)(_.debug_mmio)
   private val debugPaddrField = FieldOf(new VirtualLoadQueueEntry)(_.debug_paddr)
+  private val robIdxField = FieldOf(new VirtualLoadQueueEntry)(_.robIdx)
+  private val uopIdxField = FieldOf(new VirtualLoadQueueEntry)(_.uopIdx)
 
   //  maintain pointers
   val enqPtrExt = RegInit(VecInit((0 until io.enq.req.length).map(_.U.asTypeOf(new LqPtr))))
@@ -111,13 +113,12 @@ class VirtualLoadQueue(implicit p: Parameters) extends XSModule
   val canEnqueue = io.enq.req.map(_.valid)
   val vLoadFlow = io.enq.req.map(_.bits.numLsElem.asTypeOf(UInt(elemIdxBits.W)))
   val cancelArgs = (io.redirect.bits.robIdx, io.redirect.valid, io.redirect.bits.flushItself())
-  val needCancel = WireInit(VecInit(entries.camHitVec(
-    (entry: VirtualLoadQueueEntry, args: (RobPtr, Bool, Bool)) => {
-      val (redirectRob, redirectValid, flushItself) = args
-      entry.allocated && redirectValid &&
-        ((flushItself && entry.robIdx === redirectRob) || isAfter(entry.robIdx, redirectRob))
-    },
-    cancelArgs)))
+  val canCancel = (entry: VirtualLoadQueueEntry, args: (RobPtr, Bool, Bool)) => {
+    val (redirectRob, redirectValid, flushItself) = args
+    entry.allocated && redirectValid &&
+      ((flushItself && entry.robIdx === redirectRob) || isAfter(entry.robIdx, redirectRob))
+  }
+  val needCancel = WireInit(VecInit(entries.camHitVec(canCancel, cancelArgs)))
   val lastNeedCancel = GatedValidRegNext(needCancel)
   val enqCancel = canEnqueue.zip(io.enq.req).map{case (v , x) =>
     v && x.bits.robIdx.needFlush(io.redirect)
@@ -156,9 +157,11 @@ class VirtualLoadQueue(implicit p: Parameters) extends XSModule
   val DeqPtrMoveStride = CommitWidth
   require(DeqPtrMoveStride == CommitWidth, "DeqPtrMoveStride must be equal to CommitWidth!")
   val deqLookupVec = VecInit((0 until DeqPtrMoveStride).map(deqPtr + _.U))
-  val deqLookupEntries = deqLookupVec.map(ptr => entries.read(ptr.value))
-  val deqLookup = VecInit(deqLookupVec.zip(deqLookupEntries).map { case (ptr, entry) =>
-    entry.allocated && entry.committed && ptr =/= enqPtrExt(0)
+  val entryStatus = VecInit(entries.foreach { entry =>
+    Cat(entry.allocated, entry.allocated && entry.committed)
+  })
+  val deqLookup = VecInit(deqLookupVec.map { ptr =>
+    entryStatus(ptr.value)(0) && ptr =/= enqPtrExt(0)
   })
   val deqInSameRedirectCycle = VecInit(deqLookupVec.map(ptr => needCancel(ptr.value)))
   // make chisel happy
@@ -179,9 +182,8 @@ class VirtualLoadQueue(implicit p: Parameters) extends XSModule
   io.ldWbPtr := deqPtr
   io.lqEmpty := RegNext(validCount === 0.U)
 
-  val deqEntry = deqLookupEntries.head
-  io.lqDeqRobIdx := deqEntry.robIdx
-  io.lqDeqUopIdx := deqEntry.uopIdx
+  io.lqDeqRobIdx := entries.readField(deqPtr.value, robIdxField)
+  io.lqDeqUopIdx := entries.readField(deqPtr.value, uopIdxField)
 
   /**
    * Enqueue at dispatch
@@ -190,28 +192,32 @@ class VirtualLoadQueue(implicit p: Parameters) extends XSModule
    * Dynamic enq based on numLsElem number
    */
   io.enq.canAccept := allowEnqueue
-  // Cover every encodable flow count that fits in the queue.
-  val maxEnqFlow = (BigInt(VirtualLoadQueueSize) min
-    ((BigInt(1) << io.enq.req.head.bits.numLsElem.getWidth) - 1)).toInt
+  val enqLowBound = io.enq.req.map(_.bits.lqIdx)
+  val enqUpBound = io.enq.req.map(req => req.bits.lqIdx + req.bits.numLsElem)
+  val enqCrossLoop = enqLowBound.zip(enqUpBound).map { case (low, up) => low.flag =/= up.flag }
+  val enqEntries = io.enq.req.map { req =>
+    val entry = Wire(new VirtualLoadQueueEntry)
+    entry.allocated := true.B
+    entry.robIdx := req.bits.robIdx
+    entry.uopIdx := req.bits.uopIdx
+    entry.isvec := FuType.isVLoad(req.bits.fuType)
+    entry.committed := false.B
+    entry.debug_mmio := false.B
+    entry.debug_paddr := 0.U
+    entry
+  }
 
-  // Later writes take priority, so the lowest enqueue lane writes last.
-  for (j <- io.enq.req.indices.reverse) {
-    when (canEnqueue(j) && !enqCancel(j)) {
-      val entry = Wire(new VirtualLoadQueueEntry)
-      entry.allocated := true.B
-      entry.robIdx := io.enq.req(j).bits.robIdx
-      entry.uopIdx := io.enq.req(j).bits.uopIdx
-      entry.isvec := FuType.isVLoad(io.enq.req(j).bits.fuType)
-      entry.committed := false.B
-
-      entry.debug_mmio := false.B
-      entry.debug_paddr := 0.U
-      for (flow <- 0 until maxEnqFlow) {
-        when (flow.U < io.enq.req(j).bits.numLsElem) {
-          val index = (io.enq.req(j).bits.lqIdx + flow.U).value
-          entries.write(index, entry)
-        }
-      }
+  // One statically addressed write per slot avoids a full-table decoder for
+  // every possible flow. The lowest request lane retains write priority.
+  for (slot <- 0 until VirtualLoadQueueSize) {
+    val hits = io.enq.req.indices.map { lane =>
+      val inRange = Mux(enqCrossLoop(lane),
+        enqLowBound(lane).value <= slot.U || slot.U < enqUpBound(lane).value,
+        enqLowBound(lane).value <= slot.U && slot.U < enqUpBound(lane).value)
+      canEnqueue(lane) && !enqCancel(lane) && inRange
+    }
+    when (hits.reduce(_ || _)) {
+      entries.write(slot.U, ParallelPriorityMux(hits, enqEntries))
     }
   }
 
@@ -232,7 +238,7 @@ class VirtualLoadQueue(implicit p: Parameters) extends XSModule
     when (commitCount > i.U) {
       entries.writeField((deqPtr+i.U).value, allocatedField, false.B)
     }
-    XSError(commitCount > i.U && !deqLookupEntries(i).allocated, s"why commit invalid entry $i?\n")
+    XSError(commitCount > i.U && !entryStatus(deqLookupVec(i).value)(1), s"why commit invalid entry $i?\n")
   })
 
   // vector commit or replay
@@ -246,11 +252,7 @@ class VirtualLoadQueue(implicit p: Parameters) extends XSModule
 
   // misprediction recovery / exception redirect
   // invalidate lq term using robIdx
-  for (i <- 0 until VirtualLoadQueueSize) {
-    when (needCancel(i)) {
-      entries.writeField(i.U, allocatedField, false.B)
-    }
-  }
+  entries.camWrite(canCancel, cancelArgs, allocatedField, false.B)
 
   XSDebug(p"(ready, valid): ${io.enq.canAccept}, ${Binary(Cat(io.enq.req.map(_.valid)))}\n")
 
