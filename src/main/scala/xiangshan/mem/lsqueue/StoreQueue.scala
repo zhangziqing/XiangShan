@@ -19,9 +19,11 @@ package xiangshan.mem
 
 import org.chipsalliance.cde.config.Parameters
 import chisel3._
+import chisel3.experimental.BundleLiterals._
 import chisel3.util._
 import utility._
 import utils._
+import utils.QueueModel.{FieldOf, IntentionCallback, Storage}
 import xiangshan._
 import xiangshan.ExceptionNO._
 import xiangshan.backend._
@@ -147,8 +149,34 @@ class GenerateInfoFromSBuffer extends Bundle{
   val diffStoreEventCount = UInt(64.W)
 }
 
+/** Keep the complete instruction packed while exposing keys used by SQ queries. */
+class StoreQueueUop(implicit p: Parameters) extends XSBundle {
+  val bits = UInt((new DynInst).getWidth.W)
+  val robIdx = new RobPtr
+  val uopIdx = UopIdx()
+  val fuOpType = (new DynInst).fuOpType.cloneType
+  val storeSetHit = Bool()
+  val ssid = (new DynInst).ssid.cloneType
+  val pc = UInt(VAddrBits.W)
+}
+
+/** Payload and diagnostic views of one physical store-queue slot. */
+class StoreQueueEntry(implicit p: Parameters) extends XSBundle {
+  // Immutable physical identity lets range writes stay inside the storage contract.
+  val slot = UInt(log2Ceil(StoreQueueSize).W)
+  val uop = new StoreQueueUop
+  val data = Vec(16, UInt((XLEN / 8).W))
+  val mask = UInt(16.W)
+  val debugPaddr = UInt(PAddrBits.W)
+  val debugVaddr = UInt(VAddrBits.W)
+  val debugData = UInt(XLEN.W)
+  val debugVecUnalignedStart = UInt(log2Up(XLEN).W)
+  val debugVecUnalignedOffset = UInt(log2Up(XLEN).W)
+}
+
 // Store Queue
 class StoreQueue(implicit p: Parameters) extends XSModule
+  with IntentionCallback
   with HasDCacheParameters
   with HasCircularQueuePtrHelper
   with HasPerfEvents
@@ -200,15 +228,70 @@ class StoreQueue(implicit p: Parameters) extends XSModule
   println("StoreQueue: size:" + StoreQueueSize)
 
   // data modules
-  val uop = Reg(Vec(StoreQueueSize, new DynInst))
-  // val data = Reg(Vec(StoreQueueSize, new LsqEntry))
-  val dataModule = Module(new SQDataModule(
-    numEntries = StoreQueueSize,
-    numRead = EnsbufferWidth,
-    numWrite = StorePipelineWidth,
-    numForward = LoadPipelineWidth
-  ))
-  dataModule.io := DontCare
+  // These views share a slot lifetime, but retain their independent write guards.
+  // Membership, readiness, pointers and transaction state remain queue control.
+  private val entries = Storage(new StoreQueueEntry, StoreQueueSize,
+    Some((0 until StoreQueueSize).map(i => (new StoreQueueEntry).Lit(_.slot -> i.U))))
+  private val uopField = FieldOf(new StoreQueueEntry)(_.uop)
+  private val uopBitsField = FieldOf(new StoreQueueEntry)(_.uop.bits)
+  private val robIdxField = FieldOf(new StoreQueueEntry)(_.uop.robIdx)
+  private val uopIdxField = FieldOf(new StoreQueueEntry)(_.uop.uopIdx)
+  private val fuOpTypeField = FieldOf(new StoreQueueEntry)(_.uop.fuOpType)
+  private val pcField = FieldOf(new StoreQueueEntry)(_.uop.pc)
+  private val dataField = FieldOf(new StoreQueueEntry)(_.data)
+  private val byteFields = (0 until 16).map(i => FieldOf(new StoreQueueEntry)(_.data(i)))
+  private val maskField = FieldOf(new StoreQueueEntry)(_.mask)
+  private val debugPaddrField = FieldOf(new StoreQueueEntry)(_.debugPaddr)
+  private val debugVaddrField = FieldOf(new StoreQueueEntry)(_.debugVaddr)
+  private val debugDataField = FieldOf(new StoreQueueEntry)(_.debugData)
+  private val debugVecUnalignedStartField = FieldOf(new StoreQueueEntry)(_.debugVecUnalignedStart)
+  private val debugVecUnalignedOffsetField = FieldOf(new StoreQueueEntry)(_.debugVecUnalignedOffset)
+  private def encodeUop(uop: DynInst): StoreQueueUop = {
+    val encoded = Wire(new StoreQueueUop)
+    encoded.bits := uop.asUInt
+    encoded.robIdx := uop.robIdx
+    encoded.uopIdx := uop.uopIdx
+    encoded.fuOpType := uop.fuOpType
+    encoded.storeSetHit := uop.storeSetHit
+    encoded.ssid := uop.ssid
+    encoded.pc := uop.pc
+    encoded
+  }
+  val dataWriteEn = Wire(Vec(StorePipelineWidth, Bool()))
+  val dataWriteAddr = Wire(Vec(StorePipelineWidth, UInt(log2Up(StoreQueueSize).W)))
+  val dataWriteData = Wire(Vec(StorePipelineWidth, UInt(VLEN.W)))
+  val maskWriteEn = Wire(Vec(StorePipelineWidth, Bool()))
+  val maskWriteAddr = Wire(Vec(StorePipelineWidth, UInt(log2Up(StoreQueueSize).W)))
+  val maskWriteData = Wire(Vec(StorePipelineWidth, UInt((VLEN / 8).W)))
+  val dataRead = Wire(Vec(EnsbufferWidth, new SQDataEntry))
+  val dataNeedForward = Wire(Vec(LoadPipelineWidth, Vec(2, UInt(StoreQueueSize.W))))
+  dataWriteAddr := DontCare
+  dataWriteData := DontCare
+  maskWriteAddr := DontCare
+  maskWriteData := DontCare
+
+  // SQData8Module delays each bank write by one cycle. One encoded pipeline
+  // per lane carries the same selected bank's payload and independent mask.
+  require(isPow2(StoreQueueNWriteBanks) && StoreQueueNWriteBanks > 1)
+  private val dataCapacity = StoreQueueSize / StoreQueueNWriteBanks * StoreQueueNWriteBanks
+  for (i <- 0 until StorePipelineWidth) {
+    val dataEnable = GatedValidRegNext(dataWriteEn(i))
+    val dataIndex = RegEnable(dataWriteAddr(i), dataWriteEn(i))
+    val dataValue = RegEnable(dataWriteData(i), dataWriteEn(i))
+    when (dataEnable && dataIndex < dataCapacity.U) {
+      entries.writeField(dataIndex, dataField, dataValue.asTypeOf(new StoreQueueEntry().data))
+    }
+    val maskEnable = GatedValidRegNext(maskWriteEn(i))
+    val maskIndex = RegEnable(maskWriteAddr(i), maskWriteEn(i))
+    val maskValue = RegEnable(maskWriteData(i), maskWriteEn(i))
+    when (maskEnable && maskIndex < dataCapacity.U) {
+      entries.writeField(maskIndex, maskField, maskValue)
+    }
+    for (j <- i + 1 until StorePipelineWidth) {
+      assert(!(dataWriteEn(i) && dataWriteEn(j) && dataWriteAddr(i) === dataWriteAddr(j)))
+      assert(!(maskWriteEn(i) && maskWriteEn(j) && maskWriteAddr(i) === maskWriteAddr(j)))
+    }
+  }
   val paddrModule = Module(new SQAddrModule(
     dataWidth = PAddrBits,
     numEntries = StoreQueueSize,
@@ -244,13 +327,6 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     exceptionBuffer.io.storeAddrIn(StorePipelineWidth * 2 + i).bits.isForVSnonLeafPTE := io.vecFeedback(i).bits.isForVSnonLeafPTE
     exceptionBuffer.io.storeAddrIn(StorePipelineWidth * 2 + i).bits.uop.exceptionVec  := io.vecFeedback(i).bits.exceptionVec
   }
-
-
-  val debug_paddr = Reg(Vec(StoreQueueSize, UInt((PAddrBits).W)))
-  val debug_vaddr = Reg(Vec(StoreQueueSize, UInt((VAddrBits).W)))
-  val debug_data = Reg(Vec(StoreQueueSize, UInt((XLEN).W)))
-  val debug_vec_unaligned_start = Reg(Vec(StoreQueueSize, UInt((log2Up(XLEN)).W))) // only use for unit-stride difftest
-  val debug_vec_unaligned_offset = Reg(Vec(StoreQueueSize, UInt((log2Up(XLEN)).W))) // only use for unit-stride difftest
 
   // state & misc
   val allocated = RegInit(VecInit(List.fill(StoreQueueSize)(false.B))) // sq entry has been allocated
@@ -313,9 +389,9 @@ class StoreQueue(implicit p: Parameters) extends XSModule
   io.rob.loadMmio := DontCare
   io.rob.loadMmioUop := DontCare
 
-  // Read dataModule
+  // Read the data storage
   assert(EnsbufferWidth <= 2)
-  // rdataPtrExtNext and rdataPtrExtNext+1 entry will be read from dataModule
+  // Read rdataPtrExtNext and rdataPtrExtNext+1 with the original registered address.
   val rdataPtrExtNext = Wire(Vec(EnsbufferWidth, new SqPtr))
   val sqReadCnt = WireInit(0.U(log2Ceil(EnsbufferWidth + 1).W))
   val readyReadGoVec = Wire(Vec(EnsbufferWidth, Bool()))
@@ -355,7 +431,10 @@ class StoreQueue(implicit p: Parameters) extends XSModule
   assert(!RegNext(RegNext(io.sbuffer(0).fire) && (io.mmioStout.fire || io.vecmmioStout.fire)))
 
   for (i <- 0 until EnsbufferWidth) {
-    dataModule.io.raddr(i) := rdataPtrExtNext(i).value
+    val dataIndex = Reg(UInt(log2Up(StoreQueueSize).W))
+    dataIndex := rdataPtrExtNext(i).value
+    dataRead(i).data := entries.readField(dataIndex, dataField).asUInt
+    dataRead(i).mask := entries.readField(dataIndex, maskField)
     paddrModule.io.raddr(i) := rdataPtrExtNext(i).value
     vaddrModule.io.raddr(i) := rdataPtrExtNext(i).value
   }
@@ -378,6 +457,19 @@ class StoreQueue(implicit p: Parameters) extends XSModule
   val enqUpBound  = io.enq.req.map(x => x.bits.sqIdx + x.bits.numLsElem)
   val enqCrossLoop = enqLowBound.zip(enqUpBound).map{case (low, up) => low.flag =/= up.flag}
 
+  // Lower dispatch lanes win overlapping ranges, just like ParallelPriorityMux.
+  // Keep the wide payload on one broadcast port per lane instead of per-slot muxes.
+  for (j <- io.enq.req.indices.reverse) {
+    when (canEnqueue(j) && !enqCancel(j)) {
+      entries.camWrite(
+        (entry: StoreQueueEntry, bounds: (SqPtr, SqPtr)) => Mux(
+          bounds._1.flag =/= bounds._2.flag,
+          bounds._1.value <= entry.slot || entry.slot < bounds._2.value,
+          bounds._1.value <= entry.slot && entry.slot < bounds._2.value),
+        (enqLowBound(j), enqUpBound(j)), uopField, encodeUop(io.enq.req(j).bits))
+    }
+  }
+
   for(i <- 0 until StoreQueueSize) {
     val entryCanEnqSeq = (0 until io.enq.req.length).map { j =>
       val entryHitBound = Mux(
@@ -392,7 +484,6 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     val selectBits = ParallelPriorityMux(entryCanEnqSeq, io.enq.req.map(_.bits))
     val selectUpBound = ParallelPriorityMux(entryCanEnqSeq, enqUpBound)
     when (entryCanEnq) {
-      uop(i) := selectBits
       if (i + 1 == StoreQueueSize)
         vecLastFlow(i) := Mux(0.U === selectUpBound.value, selectBits.lastUop, false.B) else
         vecLastFlow(i) := Mux((i + 1).U === selectUpBound.value, selectBits.lastUop, false.B)
@@ -512,7 +603,7 @@ class StoreQueue(implicit p: Parameters) extends XSModule
   for (i <- 0 until StorePipelineWidth) {
     paddrModule.io.wen(i) := false.B
     vaddrModule.io.wen(i) := false.B
-    dataModule.io.mask.wen(i) := false.B
+    maskWriteEn(i) := false.B
     val stWbIndex = io.storeAddrIn(i).bits.uop.sqIdx.value
     exceptionBuffer.io.storeAddrIn(i).valid := io.storeAddrIn(i).fire && !io.storeAddrIn(i).bits.miss && !io.storeAddrIn(i).bits.isvec
     exceptionBuffer.io.storeAddrIn(i).bits := io.storeAddrIn(i).bits
@@ -545,15 +636,13 @@ class StoreQueue(implicit p: Parameters) extends XSModule
       vaddrModule.io.wen(i) := !io.storeAddrIn(i).bits.miss
 
       when (paddrModule.io.wen(i)) {
-        debug_paddr(paddrModule.io.waddr(i)) := paddrModule.io.wdata(i)
+        entries.writeField(paddrModule.io.waddr(i), debugPaddrField, paddrModule.io.wdata(i))
       }
 
       // mmio(stWbIndex) := io.storeAddrIn(i).bits.mmio
     }
     when (io.storeAddrIn(i).fire) {
-      uop(stWbIndex) := io.storeAddrIn(i).bits.uop
-      uop(stWbIndex).debugInfo := io.storeAddrIn(i).bits.uop.debugInfo
-      uop(stWbIndex).debug_seqNum := io.storeAddrIn(i).bits.uop.debug_seqNum
+      entries.writeField(stWbIndex, uopField, encodeUop(io.storeAddrIn(i).bits.uop))
     }
     XSInfo(io.storeAddrIn(i).fire && !io.storeAddrIn(i).bits.isFrmMisAlignBuf,
       "store addr write to sq idx %d pc 0x%x miss:%d vaddr %x paddr %x mmio %x isvec %x\n",
@@ -591,39 +680,39 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     }
 
     when(vaddrModule.io.wen(i)){
-      debug_vaddr(vaddrModule.io.waddr(i)) := vaddrModule.io.wdata(i)
+      entries.writeField(vaddrModule.io.waddr(i), debugVaddrField, vaddrModule.io.wdata(i))
     }
   }
 
   // Write data to sq
   // Now store data pipeline is actually 2 stages
   for (i <- 0 until StorePipelineWidth) {
-    dataModule.io.data.wen(i) := false.B
+    dataWriteEn(i) := false.B
     val stWbIndex = io.storeDataIn(i).bits.uop.sqIdx.value
     val isVec     = FuType.isVStore(io.storeDataIn(i).bits.uop.fuType)
     // sq data write takes 2 cycles:
     // sq data write s0
     when (io.storeDataIn(i).fire) {
       // send data write req to data module
-      dataModule.io.data.waddr(i) := stWbIndex
-      dataModule.io.data.wdata(i) := Mux(io.storeDataIn(i).bits.uop.fuOpType === LSUOpType.cbo_zero,
+      dataWriteAddr(i) := stWbIndex
+      dataWriteData(i) := Mux(io.storeDataIn(i).bits.uop.fuOpType === LSUOpType.cbo_zero,
         0.U,
         Mux(isVec,
           io.storeDataIn(i).bits.data,
           genVWdata(io.storeDataIn(i).bits.data, io.storeDataIn(i).bits.uop.fuOpType(2,0)))
       )
-      dataModule.io.data.wen(i) := true.B
+      dataWriteEn(i) := true.B
 
-      debug_data(dataModule.io.data.waddr(i)) := dataModule.io.data.wdata(i)
-      debug_vec_unaligned_start(dataModule.io.data.waddr(i)) := io.storeDataIn(i).bits.vecDebug.get.start
-      debug_vec_unaligned_offset(dataModule.io.data.waddr(i)) := io.storeDataIn(i).bits.vecDebug.get.offset
+      entries.writeField(dataWriteAddr(i), debugDataField, dataWriteData(i))
+      entries.writeField(dataWriteAddr(i), debugVecUnalignedStartField, io.storeDataIn(i).bits.vecDebug.get.start)
+      entries.writeField(dataWriteAddr(i), debugVecUnalignedOffsetField, io.storeDataIn(i).bits.vecDebug.get.offset)
     }
     XSInfo(io.storeDataIn(i).fire,
       "store data write to sq idx %d pc 0x%x data %x -> %x\n",
       io.storeDataIn(i).bits.uop.sqIdx.value,
       io.storeDataIn(i).bits.uop.pc,
       io.storeDataIn(i).bits.data,
-      dataModule.io.data.wdata(i)
+      dataWriteData(i)
     )
     // sq data write s1
     val lastStWbIndex = RegEnable(stWbIndex, io.storeDataIn(i).fire)
@@ -640,9 +729,9 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     // sq mask write s0
     when (io.storeMaskIn(i).fire) {
       // send data write req to data module
-      dataModule.io.mask.waddr(i) := io.storeMaskIn(i).bits.sqIdx.value
-      dataModule.io.mask.wdata(i) := io.storeMaskIn(i).bits.mask
-      dataModule.io.mask.wen(i) := true.B
+      maskWriteAddr(i) := io.storeMaskIn(i).bits.sqIdx.value
+      maskWriteData(i) := io.storeMaskIn(i).bits.mask
+      maskWriteEn(i) := true.B
     }
   }
 
@@ -653,6 +742,9 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     * The response will be valid at the next cycle after req.
     */
   // check over all lq entries and forward data from the first matched store
+  private val byteMasks = entries.foreachField(maskField, (mask: UInt) => mask)
+  private def youngestIndex(mask: UInt): UInt =
+    Mux(mask.orR, (StoreQueueSize - 1).U - PriorityEncoder(Reverse(mask)), 0.U)
   for (i <- 0 until LoadPipelineWidth) {
     // Compare deqPtr (deqPtr) and forward.sqIdx, we have two cases:
     // (1) if they have the same flag, we need to check range(tail, sqIdx)
@@ -671,10 +763,12 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     val allValidVec  = WireInit(VecInit((0 until StoreQueueSize).map(j => addrvalid(j) && datavalid(j) && allocated(j))))
 
     val lfstEnable = Constantin.createRecord("LFSTEnable", LFSTEnable)
-    val storeSetHitVec = Mux(lfstEnable,
-      WireInit(VecInit((0 until StoreQueueSize).map(j => io.forward(i).uop.loadWaitBit && uop(j).robIdx === io.forward(i).uop.waitForRobIdx))),
-      WireInit(VecInit((0 until StoreQueueSize).map(j => uop(j).storeSetHit && uop(j).ssid === io.forward(i).uop.ssid)))
-    )
+    val storeSetHitVec = VecInit(entries.camHitVec(
+      (entry: StoreQueueEntry, query: (Bool, Bool, RobPtr, UInt)) => Mux(query._1,
+        query._2 && entry.uop.robIdx === query._3,
+        entry.uop.storeSetHit && entry.uop.ssid === query._4),
+      (lfstEnable, io.forward(i).uop.loadWaitBit,
+        io.forward(i).uop.waitForRobIdx, io.forward(i).uop.ssid)))
 
     val forwardMask1 = Mux(differentFlag, ~deqMask, deqMask ^ forwardMask)
     val forwardMask2 = Mux(differentFlag, forwardMask, 0.U(StoreQueueSize.W))
@@ -687,8 +781,8 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     )
 
     // do real fwd query (cam lookup in load_s1)
-    dataModule.io.needForward(i)(0) := canForward1 & vaddrModule.io.forwardMmask(i).asUInt
-    dataModule.io.needForward(i)(1) := canForward2 & vaddrModule.io.forwardMmask(i).asUInt
+    dataNeedForward(i)(0) := canForward1 & vaddrModule.io.forwardMmask(i).asUInt
+    dataNeedForward(i)(1) := canForward2 & vaddrModule.io.forwardMmask(i).asUInt
 
     vaddrModule.io.forwardMdata(i) := io.forward(i).vaddr
     vaddrModule.io.forwardDataMask(i) := io.forward(i).mask
@@ -714,12 +808,21 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     XSPerfAccumulate("vaddr_match_failed", vpmaskNotEqual)
     XSPerfAccumulate("vaddr_match_really_failed", vaddrMatchFailed)
 
-    // Fast forward mask will be generated immediately (load_s1)
-    io.forward(i).forwardMaskFast := dataModule.io.forwardMaskFast(i)
-
-    // Forward result will be generated 1 cycle later (load_s2)
-    io.forward(i).forwardMask := dataModule.io.forwardMask(i)
-    io.forward(i).forwardData := dataModule.io.forwardData(i)
+    // Generate the fast mask in load_s1 and the forwarding result in load_s2.
+    // The original byte trees register the candidate sets, then select using
+    // the current mask/data. Preserve that ordering, including data(0) on a miss.
+    val registeredForward = Reg(Vec(2, UInt(StoreQueueSize.W)))
+    registeredForward := dataNeedForward(i)
+    for (byte <- 0 until 16) {
+      val validBytes = VecInit(byteMasks.map(_(byte))).asUInt
+      val fastHits = (dataNeedForward(i)(0) | dataNeedForward(i)(1)) & validBytes
+      val hits1 = registeredForward(0) & validBytes
+      val hits2 = registeredForward(1) & validBytes
+      val index = Mux(hits2.orR, youngestIndex(hits2), youngestIndex(hits1))
+      io.forward(i).forwardMaskFast(byte) := fastHits.orR
+      io.forward(i).forwardMask(byte) := (hits1 | hits2).orR
+      io.forward(i).forwardData(byte) := entries.readField(index, byteFields(byte))
+    }
 
     //TODO If the previous store appears out of alignment, then simply FF, this is a very unreasonable way to do it.
     //TODO But for the time being, this is the way to ensure correctness. Such a suitable opportunity to support unaligned forward.
@@ -730,25 +833,17 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     val dataInvalidMask = dataInvalidMask1 | dataInvalidMask2
     io.forward(i).dataInvalidFast := dataInvalidMask.orR
 
-    // make chisel happy
-    val dataInvalidMask1Reg = Wire(UInt(StoreQueueSize.W))
-    dataInvalidMask1Reg := RegNext(dataInvalidMask1)
-    // make chisel happy
-    val dataInvalidMask2Reg = Wire(UInt(StoreQueueSize.W))
-    dataInvalidMask2Reg := RegNext(dataInvalidMask2)
-    val dataInvalidMaskReg = dataInvalidMask1Reg | dataInvalidMask2Reg
+    val dataInvalidFlag = RegNext(dataInvalidMask.orR)
+    val dataInvalidSqIdx = RegNext(Mux(dataInvalidMask2.orR,
+      youngestIndex(dataInvalidMask2), youngestIndex(dataInvalidMask1)))
 
     // If SSID match, address not ready, mark it as addrInvalid
     // load_s2: generate addrInvalid
     val addrInvalidMask1 = (~addrValidVec.asUInt & storeSetHitVec.asUInt & forwardMask1.asUInt)
     val addrInvalidMask2 = (~addrValidVec.asUInt & storeSetHitVec.asUInt & forwardMask2.asUInt)
-    // make chisel happy
-    val addrInvalidMask1Reg = Wire(UInt(StoreQueueSize.W))
-    addrInvalidMask1Reg := RegNext(addrInvalidMask1)
-    // make chisel happy
-    val addrInvalidMask2Reg = Wire(UInt(StoreQueueSize.W))
-    addrInvalidMask2Reg := RegNext(addrInvalidMask2)
-    val addrInvalidMaskReg = addrInvalidMask1Reg | addrInvalidMask2Reg
+    val addrInvalidFlag = RegNext((addrInvalidMask1 | addrInvalidMask2).orR)
+    val addrInvalidSqIdx = RegNext(Mux(addrInvalidMask2.orR,
+      youngestIndex(addrInvalidMask2), youngestIndex(addrInvalidMask1)))
 
     // load_s2
     io.forward(i).dataInvalid := RegNext(io.forward(i).dataInvalidFast)
@@ -762,16 +857,7 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     val s2_enqPtrExt = RegNext(enqPtrExt(0))
     val s2_deqPtrExt = RegNext(deqPtrExt(0))
 
-    // addr invalid sq index
-    // make chisel happy
-    val addrInvalidMaskRegWire = Wire(UInt(StoreQueueSize.W))
-    addrInvalidMaskRegWire := addrInvalidMaskReg
-    val addrInvalidFlag = addrInvalidMaskRegWire.orR
     val hasInvalidAddr = (~addrValidVec.asUInt & needForward).orR
-
-    val addrInvalidSqIdx1 = OHToUInt(Reverse(PriorityEncoderOH(Reverse(addrInvalidMask1Reg))))
-    val addrInvalidSqIdx2 = OHToUInt(Reverse(PriorityEncoderOH(Reverse(addrInvalidMask2Reg))))
-    val addrInvalidSqIdx = Mux(addrInvalidMask2Reg.orR, addrInvalidSqIdx2, addrInvalidSqIdx1)
 
     // store-set content management
     //                +-----------------------+
@@ -807,15 +893,6 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     io.forward(i).addrInvalid := Mux(RegEnable(io.forward(i).uop.loadWaitStrict, io.forward(i).valid), RegNext(hasInvalidAddr), addrInvalidFlag)
 
     // data invalid sq index
-    // make chisel happy
-    val dataInvalidMaskRegWire = Wire(UInt(StoreQueueSize.W))
-    dataInvalidMaskRegWire := dataInvalidMaskReg
-    val dataInvalidFlag = dataInvalidMaskRegWire.orR
-
-    val dataInvalidSqIdx1 = OHToUInt(Reverse(PriorityEncoderOH(Reverse(dataInvalidMask1Reg))))
-    val dataInvalidSqIdx2 = OHToUInt(Reverse(PriorityEncoderOH(Reverse(dataInvalidMask2Reg))))
-    val dataInvalidSqIdx = Mux(dataInvalidMask2Reg.orR, dataInvalidSqIdx2, dataInvalidSqIdx1)
-
     when (dataInvalidFlag) {
       io.forward(i).dataInvalidSqIdx.flag := Mux(!s2_differentFlag || dataInvalidSqIdx >= s2_deqPtrExt.value, s2_deqPtrExt.flag, s2_enqPtrExt.flag)
       io.forward(i).dataInvalidSqIdx.value := dataInvalidSqIdx
@@ -845,12 +922,14 @@ class StoreQueue(implicit p: Parameters) extends XSModule
   val mmioDoReq = io.uncache.req.fire && !io.uncache.req.bits.nc
   val cboMmioPAddr = Reg(UInt(PAddrBits.W))
   val cboZeroOffset = RegInit(0.U(log2Ceil(CacheLineSize/XLEN).W))
-  val mmioIsCboZero = LSUOpType.isCboZero(uop(deqPtr).fuOpType) // pbmt mmio/nc
+  val mmioIsCboZero = LSUOpType.isCboZero(entries.readField(deqPtr, fuOpTypeField)) // pbmt mmio/nc
+  // RegNext samples this key in every FSM state, including the cycle leaving s_wait.
+  val mmioDeqRobIdx = entries.readField(deqPtr, robIdxField)
   switch(mmioState) {
     is(s_idle) {
-      when(RegNext(io.rob.pendingst && uop(deqPtr).robIdx === io.rob.pendingPtr && pending(deqPtr) && allocated(deqPtr) && datavalid(deqPtr) && addrvalid(deqPtr) && !hasException(deqPtr))) {
+      when(RegNext(io.rob.pendingst && mmioDeqRobIdx === io.rob.pendingPtr && pending(deqPtr) && allocated(deqPtr) && datavalid(deqPtr) && addrvalid(deqPtr) && !hasException(deqPtr))) {
         mmioState := s_req
-        uncacheUop := uop(deqPtr)
+        uncacheUop := entries.readField(deqPtr, uopBitsField).asTypeOf(new DynInst)
         uncacheUop.exceptionVec := 0.U.asTypeOf(ExceptionVec())
         uncacheUop.trigger := 0.U.asTypeOf(TriggerAction())
         cboFlushedSb := false.B
@@ -902,14 +981,14 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     }
   }
 
-  mmioReq.valid := mmioState === s_req && !LSUOpType.isCbo(uop(deqPtr).fuOpType) && !io.wfi.wfiReq
+  mmioReq.valid := mmioState === s_req && !LSUOpType.isCbo(entries.readField(deqPtr, fuOpTypeField)) && !io.wfi.wfiReq
   mmioReq.bits := DontCare
   mmioReq.bits.cmd  := MemoryOpConstants.M_XWR
   mmioReq.bits.addr := Mux(mmioIsCboZero, cboMmioPAddr + (cboZeroOffset << 3), paddrModule.io.rdata(0)) // data(deqPtr) -> rdata(0)
   mmioReq.bits.vaddr:= Mux(mmioIsCboZero, get_block_addr(vaddrModule.io.rdata(0)).asUInt + (cboZeroOffset << 3), vaddrModule.io.rdata(0))
-  mmioReq.bits.data := Mux(mmioIsCboZero, 0.U, shiftDataToLow(paddrModule.io.rdata(0), dataModule.io.rdata(0).data))
-  mmioReq.bits.mask := Mux(mmioIsCboZero, 0xFF.U, shiftMaskToLow(paddrModule.io.rdata(0), dataModule.io.rdata(0).mask))
-  mmioReq.bits.robIdx := uop(GatedRegNext(rdataPtrExtNext(0)).value).robIdx
+  mmioReq.bits.data := Mux(mmioIsCboZero, 0.U, shiftDataToLow(paddrModule.io.rdata(0), dataRead(0).data))
+  mmioReq.bits.mask := Mux(mmioIsCboZero, 0xFF.U, shiftMaskToLow(paddrModule.io.rdata(0), dataRead(0).mask))
+  mmioReq.bits.robIdx := entries.readField(GatedRegNext(rdataPtrExtNext(0)).value, robIdxField)
   mmioReq.bits.memBackTypeMM := memBackTypeMM(GatedRegNext(rdataPtrExtNext(0)).value)
   mmioReq.bits.nc := false.B
   mmioReq.bits.id := rdataPtrExt(0).value
@@ -932,7 +1011,7 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     is(nc_idle) {
       when(
         nc(rptr0) && allocated(rptr0) && !completed(rptr0) && committed(rptr0) &&
-        allvalid(rptr0) && !isVec(rptr0) && !hasException(rptr0) && !mmio(rptr0) && !LSUOpType.isCboAll(uop(rptr0).fuOpType)
+        allvalid(rptr0) && !isVec(rptr0) && !hasException(rptr0) && !mmio(rptr0) && !LSUOpType.isCboAll(entries.readField(rptr0, fuOpTypeField))
       ) {
         ncState := nc_req
         ncWaitRespPtrReg := rptr0
@@ -969,9 +1048,9 @@ class StoreQueue(implicit p: Parameters) extends XSModule
   ncReq.bits.cmd  := MemoryOpConstants.M_XWR
   ncReq.bits.addr := paddrModule.io.rdata(0)
   ncReq.bits.vaddr:= vaddrModule.io.rdata(0)
-  ncReq.bits.data := shiftDataToLow(paddrModule.io.rdata(0), dataModule.io.rdata(0).data)
-  ncReq.bits.mask := shiftMaskToLow(paddrModule.io.rdata(0), dataModule.io.rdata(0).mask)
-  ncReq.bits.robIdx := uop(GatedRegNext(rdataPtrExtNext(0)).value).robIdx
+  ncReq.bits.data := shiftDataToLow(paddrModule.io.rdata(0), dataRead(0).data)
+  ncReq.bits.mask := shiftMaskToLow(paddrModule.io.rdata(0), dataRead(0).mask)
+  ncReq.bits.robIdx := entries.readField(GatedRegNext(rdataPtrExtNext(0)).value, robIdxField)
   ncReq.bits.memBackTypeMM := memBackTypeMM(GatedRegNext(rdataPtrExtNext(0)).value)
   ncReq.bits.nc := true.B
   ncReq.bits.id := ncWaitRespPtrReg
@@ -991,7 +1070,7 @@ class StoreQueue(implicit p: Parameters) extends XSModule
 
   // CBO op type check can be delayed for 1 cycle,
   // as uncache op will not start in s_idle
-  val deqCanDoCbo = GatedRegNext(LSUOpType.isCbo(uop(deqPtr).fuOpType) && allocated(deqPtr) && addrvalid(deqPtr) && !hasException(deqPtr)) && memBackTypeMM(deqPtr)
+  val deqCanDoCbo = GatedRegNext(LSUOpType.isCbo(entries.readField(deqPtr, fuOpTypeField)) && allocated(deqPtr) && addrvalid(deqPtr) && !hasException(deqPtr)) && memBackTypeMM(deqPtr)
 
   val isCboZeroToSbVec = (0 until EnsbufferWidth).map{ i =>
     io.sbuffer(i).fire && io.sbuffer(i).bits.vecValid && io.sbuffer(i).bits.wline &&
@@ -1000,7 +1079,7 @@ class StoreQueue(implicit p: Parameters) extends XSModule
   val cboZeroToSb        = isCboZeroToSbVec.reduce(_ || _)
   val cboZeroFlushSb     = GatedRegNext(cboZeroToSb)
 
-  val cboZeroUop         = RegEnable(PriorityMux(isCboZeroToSbVec, dataBuffer.io.deq.map(x=>uop(x.bits.sqPtr.value))), cboZeroToSb)
+  val cboZeroUop         = RegEnable(PriorityMux(isCboZeroToSbVec, dataBuffer.io.deq.map(x=>entries.readField(x.bits.sqPtr.value, uopBitsField).asTypeOf(new DynInst))), cboZeroToSb)
   val cboZeroSqIdx       = RegEnable(PriorityMux(isCboZeroToSbVec, dataBuffer.io.deq.map(_.bits.sqPtr)), cboZeroToSb)
   val cboZeroValid       = RegInit(false.B)
   val cboZeroWaitFlushSb = RegInit(false.B)
@@ -1055,14 +1134,16 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     // mmio store should not be committed until uncache req is sent
     pending(deqPtr) := false.B
   }
-  XSDebug(
-    mmioDoReq,
-    p"uncache req: pc ${Hexadecimal(uop(deqPtr).pc)} " +
-    p"addr ${Hexadecimal(io.uncache.req.bits.addr)} " +
-    p"data ${Hexadecimal(io.uncache.req.bits.data)} " +
-    p"op ${Hexadecimal(io.uncache.req.bits.cmd)} " +
-    p"mask ${Hexadecimal(io.uncache.req.bits.mask)}\n"
-  )
+  if (p(LogUtilsOptionsKey).enableDebug && !p(LogUtilsOptionsKey).fpgaPlatform) {
+    XSDebug(
+      mmioDoReq,
+      p"uncache req: pc ${Hexadecimal(entries.readField(deqPtr, pcField))} " +
+      p"addr ${Hexadecimal(io.uncache.req.bits.addr)} " +
+      p"data ${Hexadecimal(io.uncache.req.bits.data)} " +
+      p"op ${Hexadecimal(io.uncache.req.bits.cmd)} " +
+      p"mask ${Hexadecimal(io.uncache.req.bits.mask)}\n"
+    )
+  }
 
   // (3) response from uncache channel: mark as datavalid
   io.uncache.resp.ready := true.B
@@ -1073,7 +1154,7 @@ class StoreQueue(implicit p: Parameters) extends XSModule
   io.mmioStout.bits.uop.exceptionVec := ExceptionNO.selectByFu(uncacheUop.exceptionVec, StaCfg)
   io.mmioStout.bits.uop.sqIdx := deqPtrExt(0)
   io.mmioStout.bits.uop.flushPipe := deqCanDoCbo // flush Pipeline to keep order in CMO
-  io.mmioStout.bits.data := shiftDataToLow(paddrModule.io.rdata(0), dataModule.io.rdata(0).data) // dataModule.io.rdata.read(deqPtr)
+  io.mmioStout.bits.data := shiftDataToLow(paddrModule.io.rdata(0), dataRead(0).data) // dataRead.read(deqPtr)
   io.mmioStout.bits.isFromLoadUnit := DontCare
   io.mmioStout.bits.debug.isMMIO := !memBackTypeMM(deqPtr)
   io.mmioStout.bits.debug.isNCIO := false.B
@@ -1116,9 +1197,9 @@ class StoreQueue(implicit p: Parameters) extends XSModule
   // TODO: implement it!
   io.vecmmioStout := DontCare
   io.vecmmioStout.valid := false.B //mmioState === s_wb && isVec(deqPtr)
-  io.vecmmioStout.bits.uop := uop(deqPtr)
+  io.vecmmioStout.bits.uop := entries.readField(deqPtr, uopBitsField).asTypeOf(new DynInst)
   io.vecmmioStout.bits.uop.sqIdx := deqPtrExt(0)
-  io.vecmmioStout.bits.data := shiftDataToLow(paddrModule.io.rdata(0), dataModule.io.rdata(0).data) // dataModule.io.rdata.read(deqPtr)
+  io.vecmmioStout.bits.data := shiftDataToLow(paddrModule.io.rdata(0), dataRead(0).data) // dataRead.read(deqPtr)
   io.vecmmioStout.bits.debug.isMMIO := !memBackTypeMM(deqPtr)
   io.vecmmioStout.bits.debug.isNCIO   := false.B
   io.vecmmioStout.bits.debug.paddr := DontCare
@@ -1151,7 +1232,7 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     val isCommit = WireInit(false.B)
     when (
       allocated(ptr) &&
-      isNotAfter(uop(ptr).robIdx, GatedRegNext(io.rob.pendingPtr)) &&
+      isNotAfter(entries.readField(ptr, robIdxField), GatedRegNext(io.rob.pendingPtr)) &&
       !needCancel(ptr) &&
       (!waitStoreS2(ptr) || isVec(ptr))) {
       if (i == 0){
@@ -1179,8 +1260,8 @@ class StoreQueue(implicit p: Parameters) extends XSModule
   commitCount := PopCount(commitVec)
   cmtPtrExt := cmtPtrExt.map(_ + commitCount)
   io.sqCommitPtr := cmtPtrExt(0)
-  io.sqCommitUopIdx := uop(cmtPtrExt(0).value).uopIdx
-  io.sqCommitRobIdx := uop(cmtPtrExt(0).value).robIdx
+  io.sqCommitUopIdx := entries.readField(cmtPtrExt(0).value, uopIdxField)
+  io.sqCommitRobIdx := entries.readField(cmtPtrExt(0).value, robIdxField)
   io.sqDeqIsVec := isVec(deqPtr)
 
   /**
@@ -1206,17 +1287,17 @@ class StoreQueue(implicit p: Parameters) extends XSModule
   // When encountering a cross page store, a request needs to be sent to storeMisalignBuffer for the high page table's paddr.
   io.maControl.toStoreMisalignBuffer.sqPtr := rdataPtrExt(0)
   io.maControl.toStoreMisalignBuffer.doDeq := isCross4KPage && isCross4KPageCanDeq && dataBuffer.io.enq(0).fire
-  io.maControl.toStoreMisalignBuffer.uop := uop(rdataPtrExt(0).value)
+  io.maControl.toStoreMisalignBuffer.uop := entries.readField(rdataPtrExt(0).value, uopBitsField).asTypeOf(new DynInst)
   for (i <- 0 until EnsbufferWidth) {
     val ptr = rdataPtrExt(i).value
     val mmioStall = if(i == 0) mmio(rdataPtrExt(0).value) else (mmio(rdataPtrExt(i).value) || mmio(rdataPtrExt(i-1).value))
     val ncStall = if(i == 0) nc(rdataPtrExt(0).value) else (nc(rdataPtrExt(i).value) || nc(rdataPtrExt(i-1).value))
     val exceptionValid = if(i == 0) hasException(rdataPtrExt(0).value) else {
-      hasException(rdataPtrExt(i).value) || (hasException(rdataPtrExt(i-1).value) && uop(rdataPtrExt(i).value).robIdx === uop(rdataPtrExt(i-1).value).robIdx)
+      hasException(rdataPtrExt(i).value) || (hasException(rdataPtrExt(i-1).value) && entries.readField(rdataPtrExt(i).value, robIdxField) === entries.readField(rdataPtrExt(i-1).value, robIdxField))
     }
-    val vecNotAllMask = dataModule.io.rdata(i).mask.orR
+    val vecNotAllMask = dataRead(i).mask.orR
     // Vector instructions that prevent triggered exceptions from being written to the 'databuffer'.
-    val vecHasExceptionFlagValid = vecExceptionFlag.valid && isVec(ptr) && vecExceptionFlag.bits.robIdx === uop(ptr).robIdx
+    val vecHasExceptionFlagValid = vecExceptionFlag.valid && isVec(ptr) && vecExceptionFlag.bits.robIdx === entries.readField(ptr, robIdxField)
 
     val misalignToDataBufferValid = allocated(rdataPtrExt(0).value) && committed(rdataPtrExt(0).value) &&
                                     (!isVec(rdataPtrExt(0).value) && allvalid(rdataPtrExt(0).value) || vecMbCommit(rdataPtrExt(0).value)) &&
@@ -1243,8 +1324,8 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     // For unaligned, we need to generate a base-aligned mask in storeunit and then do a shift split in StoreQueue.
     val Cross16ByteMask = Wire(UInt(32.W))
     val Cross16ByteData = Wire(UInt(256.W))
-    Cross16ByteMask := dataModule.io.rdata(0).mask << cross16ByteAddrLow4bit
-    Cross16ByteData := dataModule.io.rdata(0).data << (cross16ByteAddrLow4bit << 3)
+    Cross16ByteMask := dataRead(0).mask << cross16ByteAddrLow4bit
+    Cross16ByteData := dataRead(0).data << (cross16ByteAddrLow4bit << 3)
 
     val paddrLow  = Cat(paddrModule.io.rdata(0)(paddrModule.io.rdata(0).getWidth - 1, 3), 0.U(3.W))
     val paddrHigh = Cat(paddrModule.io.rdata(0)(paddrModule.io.rdata(0).getWidth - 1, 3), 0.U(3.W)) + 8.U
@@ -1312,8 +1393,8 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     }.elsewhen(!cross16Byte(ptr) && unaligned(ptr)) {
       dataBuffer.io.enq(i).bits.addr     := Cat(paddrModule.io.rdata(i)(PAddrBits - 1, 4), 0.U(4.W))
       dataBuffer.io.enq(i).bits.vaddr    := Cat(vaddrModule.io.rdata(i)(VAddrBits - 1, 4), 0.U(4.W))
-      dataBuffer.io.enq(i).bits.data     := dataModule.io.rdata(i).data << (addrLow4bit << 3)
-      dataBuffer.io.enq(i).bits.mask     := dataModule.io.rdata(i).mask
+      dataBuffer.io.enq(i).bits.data     := dataRead(i).data << (addrLow4bit << 3)
+      dataBuffer.io.enq(i).bits.mask     := dataRead(i).mask
       dataBuffer.io.enq(i).bits.wline    := paddrModule.io.rlineflag(i)
       dataBuffer.io.enq(i).bits.sqPtr    := rdataPtrExt(i)
       dataBuffer.io.enq(i).bits.prefetch := prefetch(ptr)
@@ -1323,8 +1404,8 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     }.otherwise {
       dataBuffer.io.enq(i).bits.addr     := paddrModule.io.rdata(i)
       dataBuffer.io.enq(i).bits.vaddr    := vaddrModule.io.rdata(i)
-      dataBuffer.io.enq(i).bits.data     := dataModule.io.rdata(i).data
-      dataBuffer.io.enq(i).bits.mask     := dataModule.io.rdata(i).mask
+      dataBuffer.io.enq(i).bits.data     := dataRead(i).data
+      dataBuffer.io.enq(i).bits.mask     := dataRead(i).mask
       dataBuffer.io.enq(i).bits.wline    := paddrModule.io.rlineflag(i)
       dataBuffer.io.enq(i).bits.sqPtr    := rdataPtrExt(i)
       dataBuffer.io.enq(i).bits.prefetch := prefetch(ptr)
@@ -1368,7 +1449,7 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     val mmioStall = if(i == 0) mmio(rdataPtrExt(0).value) else (mmio(rdataPtrExt(i).value) || mmio(rdataPtrExt(i-1).value))
     val ncStall = if(i == 0) nc(rdataPtrExt(0).value) else (nc(rdataPtrExt(i).value) || nc(rdataPtrExt(i-1).value))
     val exceptionVliad      = isVec(ptr) && hasException(ptr) && dataBuffer.io.enq(i).fire && dataBuffer.io.enq(i).bits.sqNeedDeq
-    (exceptionVliad, uop(ptr), vecLastFlow(ptr))
+    (exceptionVliad, entries.readField(ptr, uopBitsField).asTypeOf(new DynInst), vecLastFlow(ptr))
   }
 
   val vecCommitHasExceptionValid      = vecCommitHasException.map(_._1)
@@ -1381,9 +1462,9 @@ class StoreQueue(implicit p: Parameters) extends XSModule
   // compare robidx to select the last flow
   require(EnsbufferWidth == 2, "The vector store exception handle process only support EnsbufferWidth == 2 yet.")
   val robidxEQ = dataBuffer.io.enq(0).fire && dataBuffer.io.enq(1).fire &&
-    uop(dataBuffer.io.enq(0).bits.sqPtr.value).robIdx === uop(dataBuffer.io.enq(1).bits.sqPtr.value).robIdx
+    entries.readField(dataBuffer.io.enq(0).bits.sqPtr.value, robIdxField) === entries.readField(dataBuffer.io.enq(1).bits.sqPtr.value, robIdxField)
   val robidxNE = dataBuffer.io.enq(0).fire && dataBuffer.io.enq(1).fire && (
-    uop(dataBuffer.io.enq(0).bits.sqPtr.value).robIdx =/= uop(dataBuffer.io.enq(1).bits.sqPtr.value).robIdx
+    entries.readField(dataBuffer.io.enq(0).bits.sqPtr.value, robIdxField) =/= entries.readField(dataBuffer.io.enq(1).bits.sqPtr.value, robIdxField)
   )
   val onlyCommit0 = dataBuffer.io.enq(0).fire && !dataBuffer.io.enq(1).fire
 
@@ -1397,7 +1478,7 @@ class StoreQueue(implicit p: Parameters) extends XSModule
 
   val vecExceptionFlagCancel  = (0 until EnsbufferWidth).map{ i =>
     val ptr = dataBuffer.io.enq(i).bits.sqPtr.value
-    val vecLastFlowCommit = vecLastFlow(ptr) && (uop(ptr).robIdx === vecExceptionFlag.bits.robIdx) &&
+    val vecLastFlowCommit = vecLastFlow(ptr) && (entries.readField(ptr, robIdxField) === vecExceptionFlag.bits.robIdx) &&
                             dataBuffer.io.enq(i).fire && dataBuffer.io.enq(i).bits.sqNeedDeq
     vecLastFlowCommit
   }.reduce(_ || _)
@@ -1425,7 +1506,7 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     // commit cbo.inval to difftest
     val cmoInvalEvent = DifftestModule(new DiffCMOInvalEvent)
     cmoInvalEvent.coreid := io.hartId
-    cmoInvalEvent.valid := io.mmioStout.fire && deqCanDoCbo && LSUOpType.isCboInval(uop(deqPtr).fuOpType)
+    cmoInvalEvent.valid := io.mmioStout.fire && deqCanDoCbo && LSUOpType.isCboInval(entries.readField(deqPtr, fuOpTypeField))
     cmoInvalEvent.addr := cboMmioPAddr
 
     // DiffStoreEvent happens when rdataPtr moves.
@@ -1433,9 +1514,9 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     (0 until EnsbufferWidth).foreach { i =>
       // when i = 0, the sqPtr is rdataPtr(0), which is rdataPtrExt(0), so it applies to NC as well.
       val ptr = dataBuffer.io.enq(i).bits.sqPtr.value
-      io.diffStore.diffInfo(i).uop := uop(ptr)
-      io.diffStore.diffInfo(i).start := debug_vec_unaligned_start(ptr)
-      io.diffStore.diffInfo(i).offset := debug_vec_unaligned_offset(ptr)
+      io.diffStore.diffInfo(i).uop := entries.readField(ptr, uopBitsField).asTypeOf(new DynInst)
+      io.diffStore.diffInfo(i).start := entries.readField(ptr, debugVecUnalignedStartField)
+      io.diffStore.diffInfo(i).offset := entries.readField(ptr, debugVecUnalignedOffsetField)
       io.diffStore.pmaStore(i).valid := dataBuffer.io.enq(i).fire
       io.diffStore.pmaStore(i).bits.fromDataBufferEntry(dataBuffer.io.enq(i).bits, MemoryOpConstants.M_XWR)
     }
@@ -1451,8 +1532,8 @@ class StoreQueue(implicit p: Parameters) extends XSModule
       val ram = DifftestMem(64L * 1024 * 1024 * 1024, 8)
       val wen = allocated(ptr) && committed(ptr) && !mmio(ptr)
       val waddr = ((paddrModule.io.rdata(i) - "h80000000".U) >> 3).asUInt
-      val wdata = Mux(paddrModule.io.rdata(i)(3), dataModule.io.rdata(i).data(127, 64), dataModule.io.rdata(i).data(63, 0))
-      val wmask = Mux(paddrModule.io.rdata(i)(3), dataModule.io.rdata(i).mask(15, 8), dataModule.io.rdata(i).mask(7, 0))
+      val wdata = Mux(paddrModule.io.rdata(i)(3), dataRead(i).data(127, 64), dataRead(i).data(63, 0))
+      val wmask = Mux(paddrModule.io.rdata(i)(3), dataRead(i).mask(15, 8), dataRead(i).mask(7, 0))
       when (wen) {
         ram.write(waddr, wdata.asTypeOf(Vec(8, UInt(8.W))), wmask.asBools)
       }
@@ -1469,15 +1550,17 @@ class StoreQueue(implicit p: Parameters) extends XSModule
   io.exceptionAddr.isForVSnonLeafPTE := exceptionBuffer.io.exceptionAddr.isForVSnonLeafPTE
 
   // vector commit or replay from
-  val vecCommittmp = Wire(Vec(StoreQueueSize, Vec(VecStorePipelineWidth, Bool())))
+  val vecCommitHits = (0 until VecStorePipelineWidth).map { j =>
+    val feedback = io.vecFeedback(j)
+    entries.camHitVec(
+      (entry: StoreQueueEntry, key: (RobPtr, UInt)) =>
+        entry.uop.robIdx === key._1 && entry.uop.uopIdx === key._2,
+      (feedback.bits.robidx, feedback.bits.uopidx),
+      feedback.valid && (feedback.bits.isCommit || feedback.bits.isFlush))
+  }
   val vecCommit = Wire(Vec(StoreQueueSize, Bool()))
   for (i <- 0 until StoreQueueSize) {
-    val fbk = io.vecFeedback
-    for (j <- 0 until VecStorePipelineWidth) {
-      vecCommittmp(i)(j) := fbk(j).valid && (fbk(j).bits.isCommit || fbk(j).bits.isFlush) &&
-        uop(i).robIdx === fbk(j).bits.robidx && uop(i).uopIdx === fbk(j).bits.uopidx && allocated(i)
-    }
-    vecCommit(i) := vecCommittmp(i).reduce(_ || _)
+    vecCommit(i) := allocated(i) && vecCommitHits.map(_(i)).reduce(_ || _)
 
     when (vecCommit(i)) {
       vecMbCommit(i) := true.B
@@ -1492,12 +1575,14 @@ class StoreQueue(implicit p: Parameters) extends XSModule
 
   // misprediction recovery / exception redirect
   // invalidate sq term using robIdx
+  val cancelHits = entries.camHitVec(
+    (entry: StoreQueueEntry, query: (Bool, Bool, RobPtr, Bool)) =>
+      query._2 && (isAfter(entry.uop.robIdx, query._3) ||
+        (!query._1 && query._4 && entry.uop.robIdx === query._3)),
+    (vecExceptionFlag.valid, io.brqRedirect.valid, io.brqRedirect.bits.robIdx,
+      io.brqRedirect.bits.flushItself()))
   for (i <- 0 until StoreQueueSize) {
-    needCancel(i) := allocated(i) && !committed(i) && Mux(
-        vecExceptionFlag.valid,
-        isAfter(uop(i).robIdx, io.brqRedirect.bits.robIdx) && io.brqRedirect.valid,
-        uop(i).robIdx.needFlush(io.brqRedirect)
-      )
+    needCancel(i) := allocated(i) && !committed(i) && cancelHits(i)
     when (needCancel(i)) {
       allocated(i) := false.B
       completed(i) := false.B
@@ -1589,20 +1674,23 @@ class StoreQueue(implicit p: Parameters) extends XSModule
     XSDebug(false, !flag, " ") // otherwirse
   }
 
-  for (i <- 0 until StoreQueueSize) {
-    XSDebug(s"$i: pc %x va %x pa %x data %x ",
-      uop(i).pc,
-      debug_vaddr(i),
-      debug_paddr(i),
-      debug_data(i)
-    )
-    PrintFlag(allocated(i), "a")
-    PrintFlag(allocated(i) && addrvalid(i), "a")
-    PrintFlag(allocated(i) && datavalid(i), "d")
-    PrintFlag(allocated(i) && committed(i), "c")
-    PrintFlag(allocated(i) && pending(i), "p")
-    PrintFlag(allocated(i) && mmio(i), "m")
-    XSDebug(false, true.B, "\n")
+  // Avoid materializing Storage queries when XSLog discards the diagnostics.
+  if (p(LogUtilsOptionsKey).enableDebug && !p(LogUtilsOptionsKey).fpgaPlatform) {
+    for (i <- 0 until StoreQueueSize) {
+      XSDebug(s"$i: pc %x va %x pa %x data %x ",
+        entries.readField(i, pcField),
+        entries.readField(i, debugVaddrField),
+        entries.readField(i, debugPaddrField),
+        entries.readField(i, debugDataField)
+      )
+      PrintFlag(allocated(i), "a")
+      PrintFlag(allocated(i) && addrvalid(i), "a")
+      PrintFlag(allocated(i) && datavalid(i), "d")
+      PrintFlag(allocated(i) && committed(i), "c")
+      PrintFlag(allocated(i) && pending(i), "p")
+      PrintFlag(allocated(i) && mmio(i), "m")
+      XSDebug(false, true.B, "\n")
+    }
   }
 
 }
