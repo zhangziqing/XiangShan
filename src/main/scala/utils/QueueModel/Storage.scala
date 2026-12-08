@@ -56,7 +56,12 @@ abstract class Storage[T <: Data](val entries: Int) {
     * Other fields retain earlier same-cycle writes; later overlapping writes win.
     * Assignment normalizes the result to the field type, as with writeField.
     */
-  def updateField[D <: Data](field: FieldOf[T, D], f: D => D): Unit
+  final def updateField[D <: Data](field: FieldOf[T, D], f: D => D): Unit =
+    macro xiangshan.macros.IntentionMacros.updateField[T, D]
+
+  def updateFieldCaptured[D <: Data](
+    field: FieldOf[T, D], f: D => D, captured: => IntentionFunctionCapture[D, D]
+  ): Unit
 
   /** Maps each read-only current entry to one result in physical index order.
     * The result has `entries` elements; pending writes are not forwarded.
@@ -68,7 +73,12 @@ abstract class Storage[T <: Data](val entries: Int) {
   /** Maps only the selected read-only field, fixing the input range in the frontend.
     * Returns one result per physical entry in index order, without write forwarding.
     */
-  def foreachField[D <: Data, A <: Data](field: FieldOf[T, D], f: D => A): Seq[A]
+  final def foreachField[D <: Data, A <: Data](field: FieldOf[T, D], f: D => A): Seq[A] =
+    macro xiangshan.macros.IntentionMacros.foreachField[T, D, A]
+
+  def foreachFieldCaptured[D <: Data, A <: Data](
+    field: FieldOf[T, D], f: D => A, captured: => IntentionFunctionCapture[D, A]
+  ): Seq[A]
 }
 
 /** Module-body completion callbacks for intention capture, preserving reset inference. */
@@ -132,7 +142,7 @@ class RegStorage[T <: Data](
     }
 
   override final def readField[D <: Data](index: Int, field: FieldOf[T, D]): D =
-    field.select(read(index))
+    field.select(read(index)).readOnly
 
   override final def readField[D <: Data](index: UInt, field: FieldOf[T, D]): D = {
     val selected = (0 until entries).map(slot => index === slot.U)
@@ -213,7 +223,9 @@ class RegStorage[T <: Data](
   override final def updateCaptured(f: T => T, captured: => IntentionFunctionCapture[T, T]): Unit =
     contents.foreach(entry => entry := f(entry.readOnly))
 
-  override final def updateField[D <: Data](field: FieldOf[T, D], f: D => D): Unit =
+  override final def updateFieldCaptured[D <: Data](
+    field: FieldOf[T, D], f: D => D, captured: => IntentionFunctionCapture[D, D]
+  ): Unit =
     contents.foreach { entry =>
       val member = field.select(entry)
       member := f(member.readOnly)
@@ -222,6 +234,8 @@ class RegStorage[T <: Data](
   override final def foreachCaptured[A <: Data](f: T => A, captured: => IntentionFunctionCapture[T, A]): Seq[A] =
     contents.toSeq.map(entry => f(entry.readOnly))
 
-  override final def foreachField[D <: Data, A <: Data](field: FieldOf[T, D], f: D => A): Seq[A] =
+  override final def foreachFieldCaptured[D <: Data, A <: Data](
+    field: FieldOf[T, D], f: D => A, captured: => IntentionFunctionCapture[D, A]
+  ): Seq[A] =
     contents.toSeq.map(entry => f(field.select(entry).readOnly))
 }

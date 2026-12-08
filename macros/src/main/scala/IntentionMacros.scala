@@ -18,6 +18,18 @@ object IntentionMacros {
     q"${c.prefix.tree}.updateCaptured($f, ${captured(c)(f)})"
   }
 
+  def updateField[T: c.WeakTypeTag, D: c.WeakTypeTag](c: blackbox.Context)(field: c.Tree, f: c.Tree): c.Tree = {
+    import c.universe._
+    q"${c.prefix.tree}.updateFieldCaptured($field, $f, ${captured(c)(f)})"
+  }
+
+  def foreachField[T: c.WeakTypeTag, D: c.WeakTypeTag, A: c.WeakTypeTag](
+    c: blackbox.Context
+  )(field: c.Tree, f: c.Tree): c.Tree = {
+    import c.universe._
+    q"${c.prefix.tree}.foreachFieldCaptured($field, $f, ${captured(c)(f)})"
+  }
+
   private def captured(c: blackbox.Context)(function: c.Tree): c.Tree = {
     import c.universe._
     def unsupported(message: String): Tree =

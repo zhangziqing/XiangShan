@@ -73,39 +73,39 @@ class ModelStorage[T <: Data](
     require(index.getWidth > 0 && index.getWidth <= 64, "ModelStorage index width must be in 1..64")
     capture(index, index.getWidth, UIntType(index.getWidth))
   }
-  private def query(index: UInt, location: SourceLoc): T = {
+  private def query[D <: Data](
+    index: UInt, prototype: D, path: Option[Vector[FieldStep]], location: SourceLoc
+  ): D = {
     context()
     val capturedIndex = address(index)
+    val width = prototype.getWidth
     val value = readBridge match {
       case IntentionReadBridgeMode.PerRead =>
-        val bridge = Module(new IntentionReadBridge(layout.width, builder.id, builder.nextOp))
+        val bridge = Module(new IntentionReadBridge(width, builder.id, builder.nextOp, path.nonEmpty))
         bridge.io.index := index
         reads += bridge
         bridge.io.value
       case IntentionReadBridgeMode.PerStorage =>
-        val result = Wire(UInt(layout.width.W))
+        val result = Wire(UInt(width.W))
         wires += result
         batchReads += capturedIndex -> result
         result
     }
-    builder.read(capturedIndex, value, location)
-    value.asTypeOf(gen).readOnly
+    builder.read(capturedIndex, value, path, location)
+    value.asTypeOf(prototype).readOnly
   }
   override final def read(index: Int): T = {
     require(index >= 0 && index < entries, "static storage index is out of range")
-    query(index.U, source)
+    query(index.U, gen, None, source)
   }
-  override final def read(index: UInt): T = query(index, source)
+  override final def read(index: UInt): T = query(index, gen, None, source)
 
-  // Field APIs are not implemented by this legacy backend.
-  override final def readField[D <: Data](index: Int, field: FieldOf[T, D]): D =
-    throw new UnsupportedOperationException("ModelStorage does not support readField")
+  override final def readField[D <: Data](index: Int, field: FieldOf[T, D]): D = {
+    require(index >= 0 && index < entries, "static storage index is out of range")
+    readField(index.U, field)
+  }
   override final def readField[D <: Data](index: UInt, field: FieldOf[T, D]): D =
-    throw new UnsupportedOperationException("ModelStorage does not support readField")
-  override final def foreachField[D <: Data, A <: Data](field: FieldOf[T, D], f: D => A): Seq[A] =
-    throw new UnsupportedOperationException("ModelStorage does not support foreachField")
-  override final def updateField[D <: Data](field: FieldOf[T, D], f: D => D): Unit =
-    throw new UnsupportedOperationException("ModelStorage does not support updateField")
+    query(index, field.select(gen.cloneType), Some(EntryLayout.path(field.path)), source)
 
   private def recordWrite[D <: Data](
     index: UInt, prototype: D, content: D, path: Option[Vector[FieldStep]], location: SourceLoc
@@ -165,10 +165,10 @@ class ModelStorage[T <: Data](
     params.zipWithIndex.foreach { case (value, i) => connections += bridge.io.parameter(i) -> builder.data(value) }
     types.indices.map(bridge.io.value).toVector
   }
-  private def capturedFunction[R <: Data](
-    captured: IntentionFunctionCapture[T, R], normalize: Option[() => R], location: SourceLoc
+  private def capturedFunction[D <: Data, R <: Data](
+    input: D, captured: IntentionFunctionCapture[D, R], normalize: Option[() => R], location: SourceLoc
   ): (FunctionId, Vector[ValueId], R) = {
-    val (fid, prototype) = builder.function(() => gen.cloneType,
+    val (fid, prototype) = builder.function(() => input.cloneType,
       captured.inputs.map(data => () => data.cloneType), captured.body, normalize, location)
     val params = captured.inputs.map { data =>
       val layout = EntryLayout.fromData(data)
@@ -180,16 +180,37 @@ class ModelStorage[T <: Data](
     context()
     val location = source
     val guard = capture(when.cond.asUInt, 1, UIntType(1))
-    val (fid, params, _) = capturedFunction(captured, Some(() => gen.cloneType), location)
+    val (fid, params, _) = capturedFunction(gen, captured, Some(() => gen.cloneType), location)
     builder.update(guard, fid, params, location)
+  }
+  override final def updateFieldCaptured[D <: Data](
+    field: FieldOf[T, D], f: D => D, captured: => IntentionFunctionCapture[D, D]
+  ): Unit = {
+    context()
+    val location = source
+    val guard = capture(when.cond.asUInt, 1, UIntType(1))
+    val input = field.select(gen.cloneType)
+    val (fid, params, _) = capturedFunction(input, captured, Some(() => input.cloneType), location)
+    builder.update(guard, fid, params, location, Some(EntryLayout.path(field.path)))
   }
   override final def foreachCaptured[A <: Data](f: T => A, captured: => IntentionFunctionCapture[T, A]): Seq[A] = {
     context()
     val location = source
-    val (fid, params, prototype) = capturedFunction(captured, None, location)
+    val (fid, params, prototype) = capturedFunction(gen, captured, None, location)
     val tpe = EntryLayout.fromData(prototype).`type`
     val results = queryFunction(fid, params, Vector.fill(entries)(tpe))
     builder.foreach(fid, params, results.map(x => x: Data), tpe, location)
+    results.map(_.asTypeOf(prototype).readOnly)
+  }
+  override final def foreachFieldCaptured[D <: Data, A <: Data](
+    field: FieldOf[T, D], f: D => A, captured: => IntentionFunctionCapture[D, A]
+  ): Seq[A] = {
+    context()
+    val location = source
+    val (fid, params, prototype) = capturedFunction(field.select(gen.cloneType), captured, None, location)
+    val tpe = EntryLayout.fromData(prototype).`type`
+    val results = queryFunction(fid, params, Vector.fill(entries)(tpe))
+    builder.foreach(fid, params, results.map(x => x: Data), tpe, location, Some(EntryLayout.path(field.path)))
     results.map(_.asTypeOf(prototype).readOnly)
   }
   private def camQuery[P](
@@ -257,7 +278,8 @@ class ModelStorage[T <: Data](
     reads.foreach(r => connections += r.io.epoch -> cycle.io.epoch)
     functionQueries.foreach(r => connections += r.io.epoch -> cycle.io.epoch)
     if (batchReads.nonEmpty) {
-      val batch = Module(new IntentionReadBatchBridge(layout.width, builder.id, batchReads.size))
+      val batch = Module(new IntentionReadBatchBridge(
+        batchReads.map(_._2.getWidth).toVector, builder.id))
       connections += batch.io.epoch -> cycle.io.epoch
       batchReads.zipWithIndex.foreach { case ((index, result), i) =>
         connections ++= Seq(batch.io.index(i) -> builder.data(index), result -> batch.io.value(i))
@@ -292,11 +314,12 @@ object IntentionReadBridgeMode {
 }
 
 /** One pure current-state query per source read, independent of entry count. */
-class IntentionReadBridge(width: Int, storageId: IntentionId, opId: OpId)
+class IntentionReadBridge(width: Int, storageId: IntentionId, opId: OpId, field: Boolean = false)
   extends BlackBox with HasBlackBoxInline {
   require(width > 0, "DPI read width must be positive")
   private val bridge = IntentionFunctionCompiler.bridge(ujson.Obj(
-    "kind" -> "read", "storage" -> storageId.value, "op" -> opId.value, "width" -> width))
+    "kind" -> (if (field) "read_field" else "read"),
+    "storage" -> storageId.value, "op" -> opId.value, "width" -> width))
   override def desiredName: String = bridge.name
   val io = IO(new Bundle {
     val epoch = Input(Bool())
@@ -306,9 +329,9 @@ class IntentionReadBridge(width: Int, storageId: IntentionId, opId: OpId)
   setInline(s"$desiredName.sv", bridge.source)
 }
 
-private[IntentionModel] class IntentionReadBatchIO(width: Int, count: Int) extends Record {
-  val elements = ListMap((Seq("epoch" -> Input(Bool())) ++ (0 until count).flatMap(i => Seq(
-    s"index_$i" -> Input(UInt(64.W)), s"value_$i" -> Output(UInt(width.W))
+private[IntentionModel] class IntentionReadBatchIO(widths: Vector[Int]) extends Record {
+  val elements = ListMap((Seq("epoch" -> Input(Bool())) ++ widths.indices.flatMap(i => Seq(
+    s"index_$i" -> Input(UInt(64.W)), s"value_$i" -> Output(UInt(widths(i).W))
   ))): _*)
   def epoch: Bool = elements("epoch").asInstanceOf[Bool]
   def index(i: Int): UInt = elements(s"index_$i").asInstanceOf[UInt]
@@ -316,14 +339,14 @@ private[IntentionModel] class IntentionReadBatchIO(width: Int, count: Int) exten
 }
 
 /** All read sites share one query boundary. Any address change refreshes every port. */
-private[IntentionModel] class IntentionReadBatchBridge(width: Int, storageId: IntentionId, count: Int)
+private[IntentionModel] class IntentionReadBatchBridge(widths: Vector[Int], storageId: IntentionId)
   extends BlackBox with HasBlackBoxInline {
-  require(width > 0, "DPI read width must be positive")
-  require(count > 0, "A batch read bridge requires at least one read")
+  require(widths.nonEmpty && widths.forall(_ > 0), "DPI read widths must be positive")
   private val bridge = IntentionFunctionCompiler.bridge(ujson.Obj(
-    "kind" -> "batch", "storage" -> storageId.value, "width" -> width, "count" -> count))
+    "kind" -> "batch", "storage" -> storageId.value, "count" -> widths.size,
+    "results" -> ujson.Arr.from(widths)))
   override def desiredName: String = bridge.name
-  val io = IO(new IntentionReadBatchIO(width, count))
+  val io = IO(new IntentionReadBatchIO(widths))
   setInline(s"$desiredName.sv", bridge.source)
 }
 
@@ -385,6 +408,9 @@ object IntentionDPIEmitter {
       case UpdateOp(id, _, guard, _, params, _) =>
         Vector(s"function_guard_${id.value}" -> guard.value) ++
           params.zipWithIndex.map { case (p, i) => s"function_parameter_${id.value}_$i" -> p.value }
+      case UpdateFieldOp(id, _, guard, _, _, params, _) =>
+        Vector(s"function_guard_${id.value}" -> guard.value) ++
+          params.zipWithIndex.map { case (p, i) => s"function_parameter_${id.value}_$i" -> p.value }
       case CamWriteOp(id, _, guard, _, params, _, value, _) =>
         Vector(s"function_guard_${id.value}" -> guard.value) ++
           params.zipWithIndex.map { case (p, i) => s"function_parameter_${id.value}_$i" -> p.value } :+
@@ -394,6 +420,7 @@ object IntentionDPIEmitter {
 
   private[IntentionModel] def callbackGuards(operations: Vector[IntentionOperation]): Vector[String] = operations.collect {
     case op: UpdateOp => s"function_guard_${op.id.value}"
+    case op: UpdateFieldOp => s"function_guard_${op.id.value}"
     case op: CamWriteOp => s"function_guard_${op.id.value}"
   }
 

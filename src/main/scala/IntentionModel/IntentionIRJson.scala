@@ -48,6 +48,7 @@ object IntentionIRJson {
   implicit val matchesRW: ReadWriter[ReadMatches] = macroRW
   implicit val queryRW: ReadWriter[CamQuery] = ReadWriter.merge(anyMatchRW, hitVecRW, hitIdxRW, matchesRW)
   implicit val readRW: ReadWriter[ReadOp] = macroRW
+  implicit val readFieldRW: ReadWriter[ReadFieldOp] = macroRW
   implicit val writeRW: ReadWriter[WriteOp] = macroRW
   implicit val writeFieldRW: ReadWriter[WriteFieldOp] = macroRW
   implicit val functionIdRW: ReadWriter[FunctionId] = macroRW
@@ -55,8 +56,11 @@ object IntentionIRJson {
   implicit val camWriteRW: ReadWriter[CamWriteOp] = macroRW
   implicit val updateRW: ReadWriter[UpdateOp] = macroRW
   implicit val foreachRW: ReadWriter[ForeachOp] = macroRW
+  implicit val updateFieldRW: ReadWriter[UpdateFieldOp] = macroRW
+  implicit val foreachFieldRW: ReadWriter[ForeachFieldOp] = macroRW
   implicit val opRW: ReadWriter[IntentionOperation] =
-    ReadWriter.merge(readRW, writeRW, writeFieldRW, camQueryRW, camWriteRW, updateRW, foreachRW)
+    ReadWriter.merge(readRW, readFieldRW, writeRW, writeFieldRW, camQueryRW, camWriteRW,
+      updateRW, foreachRW, updateFieldRW, foreachFieldRW)
   implicit val functionRW: ReadWriter[IntentionFunction] = macroRW
   implicit val irRW: ReadWriter[IntentionIR] = macroRW
 
@@ -70,7 +74,7 @@ object IntentionIRJson {
 
   // Serialized descriptors bypass the typed capture API.
   private def validateDecoded(ir: IntentionIR): Unit = {
-    require(ir.schemaVersion == IntentionIR.CurrentVersion, "unsupported storage IR schema")
+    require(ir.schemaVersion == 7 || ir.schemaVersion == IntentionIR.CurrentVersion, "unsupported storage IR schema")
     require(ir.id.value >= 0 && ir.entries > 0, "invalid storage identity or capacity")
     require(ir.entry == EntryLayout.get(ir.entry.`type`), "inconsistent entry layout or packing")
     require(ir.clock.target.nonEmpty && ir.clock.tpe == UIntType(1), "invalid clock reference")
@@ -119,9 +123,11 @@ object IntentionIRJson {
       (f.inputs :+ f.output).foreach(l => require(l == EntryLayout.get(l.`type`), "invalid function layout"))
     }
     val functions = ir.functions.map(f => f.id -> f).toMap
-    def function(id: FunctionId, params: Vector[Operand]): IntentionFunction = {
+    def function(
+      id: FunctionId, params: Vector[Operand], input: IntentionType = ir.entry.`type`
+    ): IntentionFunction = {
       val f = functions.getOrElse(id, throw new IllegalArgumentException(s"unresolved function $id"))
-      require(f.inputs.map(_.`type`) == Vector(ir.entry.`type`) ++ params.map(operand), "function signature mismatch")
+      require(f.inputs.map(_.`type`) == Vector(input) ++ params.map(operand), "function signature mismatch")
       f
     }
     require(ir.operations.map(_.id).distinct.size == ir.operations.size, "duplicate operation ID")
@@ -145,6 +151,10 @@ object IntentionIRJson {
           index(i); result(id, r, ir.entry.`type`)
           require(values(r).binding match { case ReadResultValue(`id`, _) => true; case _ => false },
             "read result anchor mismatch")
+        case ReadFieldOp(id, _, i, p, r, _) =>
+          index(i); result(id, r, field(Some(p)))
+          require(values(r).binding match { case ReadResultValue(`id`, _) => true; case _ => false },
+            "field read result anchor mismatch")
         case WriteOp(_, _, g, i, v, _) => guard(g); index(i); require(operand(v) == ir.entry.`type`)
         case WriteFieldOp(_, _, g, i, p, v, _) => guard(g); index(i); require(operand(v) == field(Some(p)))
         case CamQueryOp(id, _, query, p, params, rs, _, enabled) =>
@@ -170,6 +180,14 @@ object IntentionIRJson {
           guard(g); require(function(p, params).output.`type` == UIntType(1)); require(operand(v) == field(path))
         case UpdateOp(_, _, g, transform, params, _) =>
           guard(g); require(function(transform, params).output.`type` == ir.entry.`type`)
+        case UpdateFieldOp(_, _, g, p, transform, params, _) =>
+          guard(g)
+          val input = field(Some(p))
+          require(function(transform, params, input).output.`type` == input)
+        case ForeachFieldOp(id, _, p, transform, params, rs, _) =>
+          require(rs.size == ir.entries)
+          val output = function(transform, params, field(Some(p))).output.`type`
+          rs.foreach(result(id, _, output))
         case ForeachOp(id, _, transform, params, rs, _) =>
           require(rs.size == ir.entries)
           val output = function(transform, params).output.`type`
