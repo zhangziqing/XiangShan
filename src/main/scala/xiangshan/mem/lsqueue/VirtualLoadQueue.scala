@@ -21,7 +21,7 @@ import chisel3._
 import chisel3.experimental.BundleLiterals._
 import chisel3.util._
 import utils._
-import utils.QueueModel.{FieldOf, RegStorage}
+import utils.QueueModel.{FieldOf, IntentionCallback, Storage}
 import utility._
 import xiangshan._
 import xiangshan.ExceptionNO._
@@ -48,6 +48,7 @@ class VirtualLoadQueueEntry(implicit p: Parameters) extends XSBundle {
 }
 
 class VirtualLoadQueue(implicit p: Parameters) extends XSModule
+  with IntentionCallback
   with HasDCacheParameters
   with HasCircularQueuePtrHelper
   with HasLoadHelper
@@ -84,7 +85,7 @@ class VirtualLoadQueue(implicit p: Parameters) extends XSModule
   //  Flags       : load flags
   // The control signals need to explicitly indicate the initial value.
   // Reset only allocated/isvec; the other entry fields remain uninitialized.
-  val entries = new RegStorage[VirtualLoadQueueEntry](
+  val entries: Storage[VirtualLoadQueueEntry] = Storage(
     new VirtualLoadQueueEntry, VirtualLoadQueueSize,
     Some(Seq.fill(VirtualLoadQueueSize)((new VirtualLoadQueueEntry).Lit(
       _.allocated -> false.B, _.isvec -> false.B))))
@@ -109,10 +110,14 @@ class VirtualLoadQueue(implicit p: Parameters) extends XSModule
   val allowEnqueue = validCount <= (VirtualLoadQueueSize - LSQLdEnqWidth).U
   val canEnqueue = io.enq.req.map(_.valid)
   val vLoadFlow = io.enq.req.map(_.bits.numLsElem.asTypeOf(UInt(elemIdxBits.W)))
+  val cancelArgs = (io.redirect.bits.robIdx, io.redirect.valid, io.redirect.bits.flushItself())
   val needCancel = WireInit(VecInit(entries.camHitVec(
-    (entry: VirtualLoadQueueEntry, redirect: Valid[Redirect]) =>
-      entry.robIdx.needFlush(redirect) && entry.allocated,
-    io.redirect)))
+    (entry: VirtualLoadQueueEntry, args: (RobPtr, Bool, Bool)) => {
+      val (redirectRob, redirectValid, flushItself) = args
+      entry.allocated && redirectValid &&
+        ((flushItself && entry.robIdx === redirectRob) || isAfter(entry.robIdx, redirectRob))
+    },
+    cancelArgs)))
   val lastNeedCancel = GatedValidRegNext(needCancel)
   val enqCancel = canEnqueue.zip(io.enq.req).map{case (v , x) =>
     v && x.bits.robIdx.needFlush(io.redirect)
