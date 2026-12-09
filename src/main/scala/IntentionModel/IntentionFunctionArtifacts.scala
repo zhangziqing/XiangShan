@@ -7,25 +7,33 @@ import scala.jdk.CollectionConverters._
 
 /** Submit complete captured programs and publish only successful backend bundles. */
 object IntentionFunctionArtifacts {
-  private val generated = ("(?:function-[0-9]+\\.chirrtl\\.fir|" +
+  private val generated = ("(?:intention\\.mlir|function-[0-9]+\\.chirrtl\\.fir|" +
     "storage_layout_[0-9]+\\.hpp|storage-[0-9]+\\.json|storage_functions\\.hpp|" +
     "storage_dpi\\.cpp|storage\\.hpp|Storage(?:ReadBridge_[0-9]+_[0-9]+|ReadBatchBridge_[0-9]+|CycleBridge_[0-9]+|FunctionQuery_[0-9]+_[0-9]+_fn_[0-9]+)\\.sv|storage_functions/.*)").r
 
   private val obsolete = "storage-layout-[0-9]+\\.fir".r
 
   private[IntentionModel] def compile(models: Vector[IntentionIR]): IntentionCompiledArtifacts =
-    compileDescriptors(ujson.Arr.from(models.sortBy(_.id.value).map(ir => ujson.read(IntentionIRJson.encode(ir)))))
-
-  private[IntentionModel] def compileDescriptors(input: ujson.Value): IntentionCompiledArtifacts = {
-    val files = IntentionFunctionCompiler.request(input)("files").obj.toVector
-      .map { case (name, source) => name -> source.str }.sortBy(_._1)
-    files.foreach { case (name, _) =>
-      val path = Paths.get(name)
-      require(!path.isAbsolute && path.normalize() == path && !path.startsWith("..") &&
-        generated.pattern.matcher(name).matches(), s"invalid CIRCT artifact path: $name")
+    IntentionFunctionCompiler.temporary { directory =>
+      val input = directory.resolve("capture.mlir")
+      Files.write(input, IntentionIRMLIR.encode(models, directory).getBytes(UTF_8))
+      compileDescriptors(input)
     }
-    IntentionCompiledArtifacts(files)
-  }
+
+  private[IntentionModel] def compileDescriptors(input: Path): IntentionCompiledArtifacts =
+    IntentionFunctionCompiler.temporary { directory =>
+      IntentionFunctionCompiler.compile(input, directory)
+      val stream = Files.walk(directory)
+      val files = try stream.iterator().asScala.filter(Files.isRegularFile(_)).toVector
+        .map(file => directory.relativize(file).toString -> new String(Files.readAllBytes(file), UTF_8))
+        .sortBy(_._1) finally stream.close()
+      files.foreach { case (name, _) =>
+        val path = Paths.get(name)
+        require(!path.isAbsolute && path.normalize() == path && !path.startsWith("..") &&
+          generated.pattern.matcher(name).matches(), s"invalid CIRCT artifact path: $name")
+      }
+      IntentionCompiledArtifacts(files)
+    }
 
   private def existing(directory: Path): Vector[Path] = {
     if (!Files.exists(directory)) return Vector.empty

@@ -34,10 +34,9 @@ private[IntentionModel] class IntentionFunctionQueryBridge(
   exposeOverflow: Boolean = false
 ) extends BlackBox with HasBlackBoxInline {
   require(results.nonEmpty && (parameters ++ results).forall(_ > 0))
-  private val bridge = IntentionFunctionCompiler.bridge(ujson.Obj(
-    "kind" -> "query", "storage" -> storage.value, "op" -> op.value, "function" -> function.value,
-    "parameters" -> ujson.Arr.from(parameters), "results" -> ujson.Arr.from(results),
-    "overflow" -> exposeOverflow))
+  private val bridge = IntentionFunctionCompiler.bridge("query", storage.value,
+    op = op.value, function = function.value, parameters = parameters, results = results,
+    overflow = exposeOverflow)
   override def desiredName: String = bridge.name
   val io = IO(new IntentionFunctionQueryIO(parameters, bridge, exposeOverflow))
   setInline(s"$desiredName.sv", bridge.source)

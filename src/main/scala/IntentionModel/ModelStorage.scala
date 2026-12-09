@@ -317,9 +317,8 @@ object IntentionReadBridgeMode {
 class IntentionReadBridge(width: Int, storageId: IntentionId, opId: OpId, field: Boolean = false)
   extends BlackBox with HasBlackBoxInline {
   require(width > 0, "DPI read width must be positive")
-  private val bridge = IntentionFunctionCompiler.bridge(ujson.Obj(
-    "kind" -> (if (field) "read_field" else "read"),
-    "storage" -> storageId.value, "op" -> opId.value, "width" -> width))
+  private val bridge = IntentionFunctionCompiler.bridge(
+    if (field) "read_field" else "read", storageId.value, op = opId.value, width = width)
   override def desiredName: String = bridge.name
   val io = IO(new Bundle {
     val epoch = Input(Bool())
@@ -342,9 +341,8 @@ private[IntentionModel] class IntentionReadBatchIO(widths: Vector[Int]) extends 
 private[IntentionModel] class IntentionReadBatchBridge(widths: Vector[Int], storageId: IntentionId)
   extends BlackBox with HasBlackBoxInline {
   require(widths.nonEmpty && widths.forall(_ > 0), "DPI read widths must be positive")
-  private val bridge = IntentionFunctionCompiler.bridge(ujson.Obj(
-    "kind" -> "batch", "storage" -> storageId.value, "count" -> widths.size,
-    "results" -> ujson.Arr.from(widths)))
+  private val bridge = IntentionFunctionCompiler.bridge("batch", storageId.value,
+    count = widths.size, results = widths)
   override def desiredName: String = bridge.name
   val io = IO(new IntentionReadBatchIO(widths))
   setInline(s"$desiredName.sv", bridge.source)
@@ -378,10 +376,8 @@ class IntentionCycleBridge(
   private val arguments = IntentionDPIEmitter.cyclePins(widths, extras)
   private val guards = (if (initialized) Vector("reset") else Vector.empty) ++
     widths.indices.map(i => s"guard_$i") ++ extraGuards
-  private val bridge = IntentionFunctionCompiler.bridge(ujson.Obj(
-    "kind" -> "cycle", "storage" -> storageId.value,
-    "ports" -> ujson.Arr.from(arguments.map { case (name, width) => ujson.Obj("name" -> name, "width" -> width) }),
-    "guards" -> ujson.Arr.from(guards)))
+  private val bridge = IntentionFunctionCompiler.bridge("cycle", storageId.value,
+    ports = arguments, guards = guards)
   override def desiredName: String = bridge.name
   val io = IO(new IntentionCycleIO(widths, extras))
   setInline(s"$desiredName.sv", bridge.source)
@@ -431,24 +427,16 @@ object IntentionDPIEmitter {
     IntentionFunctionArtifacts.emit(IntentionFunctionArtifacts.compile(models), directory)
 }
 
-/** Validate generated artifacts or regenerate C++ from saved JSON descriptors. */
+/** Validate generated artifacts or regenerate them from the saved Intention MLIR. */
 object IntentionDescriptorMain {
   def main(args: Array[String]): Unit = {
     require(args.length == 2 && Set("--check", "--emit")(args(0)),
       "Usage: IntentionDescriptorMain (--check|--emit) <generated-src-directory>")
     val directory = Paths.get(args(1))
-    val stream = Files.newDirectoryStream(directory, "storage-*.json")
-    val files = try stream.iterator().asScala.toVector.sortBy(_.getFileName.toString) finally stream.close()
-    val descriptors = files.map { file =>
-      val text = new String(Files.readAllBytes(file), UTF_8)
-      val id = IntentionIRJson.readId(text)
-      require(file.getFileName.toString == s"storage-${id.value}.json", "descriptor filename/ID mismatch")
-      ujson.read(text)
-    }
-    val compiled = IntentionFunctionArtifacts.compileDescriptors(ujson.Arr.from(descriptors))
+    val compiled = IntentionFunctionArtifacts.compileDescriptors(directory.resolve("intention.mlir"))
     if (args(0) == "--check") IntentionFunctionArtifacts.check(compiled, directory)
     else IntentionFunctionArtifacts.emit(compiled, directory)
-    println(s"${if (args(0) == "--check") "Validated" else "Generated"} CIRCT artifacts for ${descriptors.size} storages")
+    println(s"${if (args(0) == "--check") "Validated" else "Generated"} CIRCT Intention artifacts")
   }
 }
 
