@@ -30,9 +30,9 @@ final case class EntryField(path: Vector[FieldStep], `type`: IntentionType, offs
   def signed: Boolean = `type`.isInstanceOf[SIntType]
 }
 final case class EntryLayout(
-  @upickle.implicits.key("shape") `type`: IntentionType,
-  @upickle.implicits.key("totalWidth") width: Int,
-  @upickle.implicits.key("leaves") fields: Vector[EntryField],
+  `type`: IntentionType,
+  width: Int,
+  fields: Vector[EntryField],
   packing: String
 )
 

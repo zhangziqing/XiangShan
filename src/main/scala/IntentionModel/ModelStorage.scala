@@ -9,11 +9,9 @@ import chisel3.util.HasBlackBoxInline
 import circt.stage.FirtoolOption
 import firrtl.annotations.{Annotation, NoTargetAnnotation}
 import firrtl.options.{HasShellOptions, ShellOption, Unserializable}
-import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Path, Paths}
+import java.nio.file.{Path, Paths}
 import scala.collection.immutable.ListMap
 import scala.collection.mutable.ArrayBuffer
-import scala.jdk.CollectionConverters._
 import utils.QueueModel.{FieldOf, IntentionCallback, Storage, IntentionFunctionCapture}
 
 /** Software implementation selected by the generation scope for Storage calls.

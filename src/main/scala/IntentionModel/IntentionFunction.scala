@@ -19,7 +19,7 @@ final case class IntentionFunction(
   output: EntryLayout,
   inputClasses: Vector[String],
   outputClass: String,
-  @upickle.implicits.key("chirrtl") body: String
+  body: String
 )
 
 private[IntentionModel] final case class IntentionFunctionCaptureAnnotation(
