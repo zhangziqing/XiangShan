@@ -4,20 +4,6 @@ package IntentionModel
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 
-private[IntentionModel] sealed trait IntentionBridgeRequest { def storage: Long }
-private[IntentionModel] final case class ReadBridgeRequest(storage: Long, op: Long, width: Int)
-  extends IntentionBridgeRequest
-private[IntentionModel] final case class ReadFieldBridgeRequest(storage: Long, op: Long, width: Int)
-  extends IntentionBridgeRequest
-private[IntentionModel] final case class BatchBridgeRequest(storage: Long, widths: Vector[Int])
-  extends IntentionBridgeRequest
-private[IntentionModel] final case class QueryBridgeRequest(
-  storage: Long, op: Long, function: Long, parameters: Vector[Int], results: Vector[Int], overflow: Boolean
-) extends IntentionBridgeRequest
-private[IntentionModel] final case class CycleBridgeRequest(
-  storage: Long, ports: Vector[(String, Int)], guards: Vector[String]
-) extends IntentionBridgeRequest
-
 /** Serialize the existing boundary IR; callback computation stays in FIRRTL. */
 object IntentionIRMLIR {
   private[IntentionModel] def quote(value: String): String = {
@@ -161,27 +147,4 @@ object IntentionIRMLIR {
     }.mkString + "}\n"
   }
 
-  private[IntentionModel] def bridge(request: IntentionBridgeRequest): String = {
-    val (name, attrs) = request match {
-      case ReadBridgeRequest(storage, op, width) =>
-        "bridge_read" -> Vector(attribute("storage", integer(storage)), attribute("op", integer(op)),
-          attribute("width", integer(width)))
-      case ReadFieldBridgeRequest(storage, op, width) =>
-        "bridge_read_field" -> Vector(attribute("storage", integer(storage)), attribute("op", integer(op)),
-          attribute("width", integer(width)))
-      case BatchBridgeRequest(storage, widths) =>
-        "bridge_batch" -> Vector(attribute("storage", integer(storage)),
-          attribute("widths", integers(widths.map(_.toLong))))
-      case QueryBridgeRequest(storage, op, function, parameters, results, overflow) =>
-        "bridge_query" -> Vector(attribute("storage", integer(storage)), attribute("op", integer(op)),
-          attribute("function", integer(function)), attribute("parameters", integers(parameters.map(_.toLong))),
-          attribute("results", integers(results.map(_.toLong))), attribute("overflow", overflow.toString))
-      case CycleBridgeRequest(storage, ports, guards) =>
-        "bridge_cycle" -> Vector(attribute("storage", integer(storage)),
-          attribute("ports", array(ports.map { case (port, bits) =>
-            s"{name = ${quote(port)}, width = ${integer(bits)}}"
-          })), attribute("guards", array(guards.map(quote))))
-    }
-    s"module {\n  \"intention.$name\"() {${attrs.mkString(", ")}} : () -> ()\n}\n"
-  }
 }

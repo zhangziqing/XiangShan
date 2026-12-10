@@ -3,8 +3,7 @@ package IntentionModel
 
 import chisel3._
 import firrtl.AnnotationSeq
-import firrtl.annotations.TargetToken
-import firrtl.annotations.{NoTargetAnnotation, ReferenceTarget}
+import firrtl.annotations.{NoTargetAnnotation, ReferenceTarget, SingleTargetAnnotation}
 import firrtl.options.Unserializable
 import firrtl.options.{Dependency, Phase}
 import firrtl.stage.FirrtlCircuitAnnotation
@@ -243,10 +242,17 @@ object EntryLayout {
 /** Stage consumes these exact capture anchors before calling firtool. */
 private[IntentionModel] final case class IntentionWiringAnnotation(
   module: String,
-  wires: Vector[String],
-  instances: Vector[String],
-  defaults: Vector[ReferenceTarget],
-  connections: Vector[(ReferenceTarget, ReferenceTarget)]
+  wires: Vector[String]
+) extends NoTargetAnnotation with Unserializable
+
+private[IntentionModel] final case class IntentionOverflowAnnotation(
+  target: ReferenceTarget, storage: Long, op: Int
+) extends SingleTargetAnnotation[ReferenceTarget] {
+  def duplicate(target: ReferenceTarget): IntentionOverflowAnnotation = copy(target = target)
+}
+
+private[IntentionModel] final case class IntentionCompilationAnnotation(
+  session: IntentionIRSession, build: java.nio.file.Path, mode: IntentionReadBridgeMode
 ) extends NoTargetAnnotation with Unserializable
 
 private[IntentionModel] final case class IntentionPendingIRAnnotation(finish: () => Unit)
@@ -424,18 +430,6 @@ class IntentionCapturePhase extends Phase {
     val wiring = annotations.collect { case a: IntentionWiringAnnotation => a }
     if (wiring.isEmpty) return annotations
     val byModule = wiring.groupBy(_.module)
-    def expression(target: ReferenceTarget, owner: String): Expression = {
-      require(target.module == owner && target.path.size <= 1, "nonlocal storage capture target")
-      val root: Expression = target.path.headOption match {
-        case Some((instance, _)) => SubField(Reference(instance.value), target.ref)
-        case None => Reference(target.ref)
-      }
-      target.component.foldLeft(root) {
-        case (e, TargetToken.Field(name)) => SubField(e, name)
-        case (e, TargetToken.Index(index)) => SubIndex(e, index, UnknownType)
-        case _ => throw new IllegalArgumentException("unsupported storage target component")
-      }
-    }
     val circuits = annotations.collect { case c: FirrtlCircuitAnnotation => c }
     require(circuits.size == 1, "storage capture requires one elaborated circuit")
     val seen = scala.collection.mutable.Set.empty[String]
@@ -444,27 +438,19 @@ class IntentionCapturePhase extends Phase {
         seen += mod.name
         val captures = byModule(mod.name)
         val wires = captures.flatMap(_.wires).toSet
-        val instances = captures.flatMap(_.instances).toSet
         val declarations = scala.collection.mutable.ArrayBuffer.empty[Statement]
         val foundWires = scala.collection.mutable.Set.empty[String]
-        val foundInstances = scala.collection.mutable.Set.empty[String]
         def lift(s: Statement): Statement = s match {
           case w: DefWire if wires(w.name) =>
             require(w.tpe.isInstanceOf[FirrtlUIntType], "storage capture wires must be packed UInt")
             declarations += w; foundWires += w.name; EmptyStmt
-          case i: DefInstance if instances(i.name) =>
-            declarations += i; foundInstances += i.name; EmptyStmt
           case other => other.mapStmt(lift)
         }
         val body = lift(mod.body)
-        require(foundWires.toSet == wires && foundInstances.toSet == instances, "missing storage capture anchors")
-        val defaults = foundWires.toVector.sorted.map(name => ReferenceTarget(
-          circuits.head.circuit.main, mod.name, Seq.empty, name, Seq.empty)) ++ captures.flatMap(_.defaults)
-        val zero = defaults.map(t => Connect(NoInfo, expression(t, mod.name), UIntLiteral(0, IntWidth(1))))
-        val connections = captures.flatMap(_.connections).map { case (sink, source) =>
-          Connect(NoInfo, expression(sink, mod.name), expression(source, mod.name))
-        }
-        mod.copy(body = Block(declarations.toVector ++ zero ++ Vector(body) ++ connections))
+        require(foundWires.toSet == wires, "missing storage capture anchors")
+        val defaults = foundWires.toVector.sorted.map(name =>
+          Connect(NoInfo, Reference(name), UIntLiteral(0, IntWidth(1))))
+        mod.copy(body = Block(declarations.toVector ++ defaults ++ Vector(body)))
       case other => other
     }
     val updated = circuits.head.copy(circuit = circuits.head.circuit.mapModule(module))

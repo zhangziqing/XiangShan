@@ -7,6 +7,9 @@ import chisel3.experimental.{annotate, ChiselAnnotation}
 import firrtl.annotations.NoTargetAnnotation
 import firrtl.options.{Dependency, Phase, Unserializable}
 import firrtl.stage.FirrtlCircuitAnnotation
+import circt.stage.{FirtoolBinaryPath, FirtoolOption}
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Files
 
 final case class FunctionId(value: Long)
 
@@ -80,9 +83,25 @@ class IntentionFunctionPhase extends Phase {
       a.session.recordFunction(IntentionFunction(a.id, a.module, a.source,
         a.inputs, a.output, original))
     }
-    annotations.flatMap {
+    val sealedAnnotations = annotations.flatMap {
       case _: IntentionFunctionCaptureAnnotation => Seq.empty
       case pending: IntentionPendingIRAnnotation => pending.finish(); Seq.empty
+      case other => Seq(other)
+    }
+    sealedAnnotations.flatMap {
+      case IntentionCompilationAnnotation(session, build, mode) =>
+        val source = build.toAbsolutePath.resolve("intention-input")
+        val input = source.resolve("capture.mlir")
+        Files.createDirectories(source)
+        Files.write(input, IntentionIRMLIR.encode(session.models, source).getBytes(UTF_8))
+        val options = Seq(
+          FirtoolOption(s"--intention-input=$input"),
+          FirtoolOption(s"--intention-cpp-dir=${build.toAbsolutePath.resolve("generated-src/intention")}")) ++
+          (if (mode == IntentionReadBridgeMode.PerStorage) Seq(FirtoolOption("--intention-batch-reads")) else Seq.empty) ++
+          (if (sys.env.get("INTENTION_STORAGE_BITMAPS").contains("0")) Seq(FirtoolOption("--cpp-disable-filter")) else Seq.empty)
+        val binary = if (sealedAnnotations.exists(_.isInstanceOf[FirtoolBinaryPath])) Seq.empty
+          else Seq(new FirtoolBinaryPath(IntentionFunctionCompiler.binary))
+        options ++ binary
       case other => Seq(other)
     }
   }
