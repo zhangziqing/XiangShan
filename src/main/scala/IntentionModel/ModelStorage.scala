@@ -428,7 +428,7 @@ object IntentionDPIEmitter {
 object IntentionDescriptorMain {
   def main(args: Array[String]): Unit = {
     require(args.length == 2 && Set("--check", "--emit")(args(0)),
-      "Usage: IntentionDescriptorMain (--check|--emit) <generated-src-directory>")
+      "Usage: IntentionDescriptorMain (--check|--emit) <intention-artifact-directory>")
     val directory = Paths.get(args(1))
     val compiled = IntentionFunctionArtifacts.compileDescriptors(directory.resolve("intention.mlir"))
     if (args(0) == "--check") IntentionFunctionArtifacts.check(compiled, directory)
