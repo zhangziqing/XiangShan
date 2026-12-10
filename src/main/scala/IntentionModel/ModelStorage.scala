@@ -8,7 +8,7 @@ import chisel3.stage.ChiselGeneratorAnnotation
 import circt.stage.FirtoolOption
 import firrtl.annotations.{Annotation, NoTargetAnnotation}
 import firrtl.options.{HasShellOptions, ShellOption, Unserializable}
-import java.nio.file.{Path, Paths}
+import java.nio.file.Path
 import scala.collection.mutable.ArrayBuffer
 import utils.QueueModel.{FieldOf, IntentionCallback, Storage, IntentionFunctionCapture}
 
@@ -271,34 +271,6 @@ object IntentionReadBridgeMode {
   case object PerStorage extends IntentionReadBridgeMode
 }
 
-/** Compile standalone captured programs through CIRCT. */
-object IntentionDPIEmitter {
-
-  def cpp(models: Vector[IntentionIR]): String =
-    IntentionFunctionArtifacts.compile(models).files.toMap.apply("storage_dpi.cpp")
-
-  def emit(models: Vector[IntentionIR], directory: Path): Unit =
-    IntentionFunctionArtifacts.emit(IntentionFunctionArtifacts.compile(models), directory)
-}
-
-/** Validate generated artifacts or regenerate them from the saved Intention MLIR. */
-object IntentionDescriptorMain {
-  def main(args: Array[String]): Unit = {
-    require(args.length == 2 && Set("--check", "--emit")(args(0)),
-      "Usage: IntentionDescriptorMain (--check|--emit) <intention-artifact-directory>")
-    val directory = Paths.get(args(1))
-    val compiled = IntentionFunctionArtifacts.compileDescriptors(directory.resolve("intention.mlir"))
-    if (args(0) == "--check") IntentionFunctionArtifacts.check(compiled, directory)
-    else IntentionFunctionArtifacts.emit(compiled, directory)
-    println(s"${if (args(0) == "--check") "Validated" else "Generated"} CIRCT Intention artifacts")
-  }
-}
-
-/** Compatibility entry point for saved descriptor artifacts. */
-object StorageDescriptorMain {
-  def main(args: Array[String]): Unit = IntentionDescriptorMain.main(args)
-}
-
 sealed trait IntentionBackend
 object IntentionBackend {
   case object RTL extends IntentionBackend
@@ -327,8 +299,7 @@ object IntentionBackendAnnotation extends HasShellOptions {
 }
 
 object IntentionModelStage {
-  /** Generate the same module source for either target. The stage owns the
-    * backend scope, session, instance IDs and software artifact emission.
+  /** Run the stage with the selected Storage backend; firtool emits the C++ artifacts.
     */
   def emit(
     generator: () => RawModule,
