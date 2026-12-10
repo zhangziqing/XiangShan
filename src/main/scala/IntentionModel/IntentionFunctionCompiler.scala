@@ -3,6 +3,8 @@ package IntentionModel
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
+import org.json4s.DefaultFormats
+import org.json4s.jackson.JsonMethods.parse
 import scala.jdk.CollectionConverters._
 
 private[IntentionModel] final case class IntentionCompiledArtifacts(
@@ -46,33 +48,21 @@ private[IntentionModel] object IntentionFunctionCompiler {
     require(result.exitCode == 0, s"CIRCT Intention compilation failed:\n${result.err.text()}")
   }
 
-  private val bridges = scala.collection.mutable.Map.empty[String, IntentionBridge]
-  def bridge(kind: String, storage: Long, op: Long = 0, function: Long = 0,
-    width: Int = 0, count: Int = 0, parameters: Vector[Int] = Vector.empty,
-    results: Vector[Int] = Vector.empty, ports: Vector[(String, Int)] = Vector.empty,
-    guards: Vector[String] = Vector.empty, overflow: Boolean = false): IntentionBridge = bridges.synchronized {
-    val input = IntentionIRMLIR.bridge(kind, storage, op, function, width, count,
-      parameters, results, ports, guards, overflow)
-    bridges.getOrElseUpdate(input, temporary { directory =>
+  private val bridges = scala.collection.mutable.Map.empty[IntentionBridgeRequest, IntentionBridge]
+  def bridge(request: IntentionBridgeRequest): IntentionBridge = bridges.synchronized {
+    val input = IntentionIRMLIR.bridge(request)
+    bridges.getOrElseUpdate(request, temporary { directory =>
       val request = directory.resolve("request.mlir")
       Files.write(request, input.getBytes(UTF_8))
       val output = directory.resolve("output")
       compile(request, output)
-      val metadata = new String(Files.readAllBytes(output.resolve("bridge.mlir")), UTF_8)
-      // Only read the fixed, compiler-owned bridge summary, not arbitrary MLIR.
-      def matched(pattern: String): scala.util.matching.Regex.Match =
-        pattern.r.findFirstMatchIn(metadata).getOrElse(
-          throw new IllegalArgumentException("invalid CIRCT bridge summary"))
-      def array(name: String): Vector[Int] = {
-        val contents = Option(matched(s"\\b$name = array<i64(?:: ([^>]*))?>").group(1)).getOrElse("")
-        if (contents.isEmpty) Vector.empty else contents.split(",").toVector.map(_.trim.toInt)
-      }
-      val name = matched("\\bname = \"([A-Za-z_][A-Za-z_0-9]*)\"").group(1)
-      val words = matched("\\bwords = ([0-9]+) : i64").group(1).toInt
-      val widths = array("field_widths")
-      val offsets = array("field_offsets")
-      require(widths.size == offsets.size, "invalid CIRCT result packing")
-      val fields = widths.zip(offsets).map { case (bits, offset) => IntentionResultField(bits, offset) }
+      implicit val formats = DefaultFormats
+      val summary = parse(new String(Files.readAllBytes(output.resolve("bridge.json")), UTF_8))
+      val name = (summary \ "name").extract[String]
+      val words = (summary \ "words").extract[Int]
+      val fields = (summary \ "fields").children.map { field =>
+        IntentionResultField((field \ "width").extract[Int], (field \ "offset").extract[Int])
+      }.toVector
       require(fields.forall(f => f.width > 0 && f.offset >= 0 && f.end.toLong <= words.toLong * 64),
         "invalid CIRCT result range")
       IntentionBridge(name, new String(Files.readAllBytes(output.resolve(name + ".sv")), UTF_8), words, fields)

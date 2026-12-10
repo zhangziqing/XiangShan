@@ -2,17 +2,13 @@
 package IntentionModel
 
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Path, Paths}
+import java.nio.file.{Files, Path}
 import scala.jdk.CollectionConverters._
 
-/** Submit complete captured programs and publish only successful backend bundles. */
+/** Compile captured programs and own every artifact in the supplied output directory.
+  * IntentionModelStage reserves generated-src/intention for this backend.
+  */
 object IntentionFunctionArtifacts {
-  private val generated = ("(?:intention\\.mlir|storage_layout_[0-9]+\\.hpp|storage_functions\\.hpp|" +
-    "storage_dpi\\.cpp|storage\\.hpp|Storage(?:ReadBridge_[0-9]+_[0-9]+|ReadBatchBridge_[0-9]+|CycleBridge_[0-9]+|FunctionQuery_[0-9]+_[0-9]+_fn_[0-9]+)\\.sv|storage_functions/function_[0-9]+\\.hpp)").r
-
-  private val obsolete = ("(?:storage-layout-[0-9]+\\.fir|function-[0-9]+\\.chirrtl\\.fir|" +
-    "storage-[0-9]+\\.json)").r
-
   private[IntentionModel] def compile(models: Vector[IntentionIR]): IntentionCompiledArtifacts =
     IntentionFunctionCompiler.temporary { directory =>
       val input = directory.resolve("capture.mlir")
@@ -27,20 +23,13 @@ object IntentionFunctionArtifacts {
       val files = try stream.iterator().asScala.filter(Files.isRegularFile(_)).toVector
         .map(file => directory.relativize(file).toString -> new String(Files.readAllBytes(file), UTF_8))
         .sortBy(_._1) finally stream.close()
-      files.foreach { case (name, _) =>
-        val path = Paths.get(name)
-        require(!path.isAbsolute && path.normalize() == path && !path.startsWith("..") &&
-          generated.pattern.matcher(name).matches(), s"invalid CIRCT artifact path: $name")
-      }
       IntentionCompiledArtifacts(files)
     }
 
   private def existing(directory: Path): Vector[Path] = {
     if (!Files.exists(directory)) return Vector.empty
     val stream = Files.walk(directory)
-    try stream.iterator().asScala.filter(Files.isRegularFile(_)).filter(file =>
-      (generated.pattern.matcher(directory.relativize(file).toString).matches() ||
-        obsolete.pattern.matcher(directory.relativize(file).toString).matches())).toVector
+    try stream.iterator().asScala.filter(Files.isRegularFile(_)).toVector
     finally stream.close()
   }
 

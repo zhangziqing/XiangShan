@@ -4,6 +4,20 @@ package IntentionModel
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 
+private[IntentionModel] sealed trait IntentionBridgeRequest { def storage: Long }
+private[IntentionModel] final case class ReadBridgeRequest(storage: Long, op: Long, width: Int)
+  extends IntentionBridgeRequest
+private[IntentionModel] final case class ReadFieldBridgeRequest(storage: Long, op: Long, width: Int)
+  extends IntentionBridgeRequest
+private[IntentionModel] final case class BatchBridgeRequest(storage: Long, widths: Vector[Int])
+  extends IntentionBridgeRequest
+private[IntentionModel] final case class QueryBridgeRequest(
+  storage: Long, op: Long, function: Long, parameters: Vector[Int], results: Vector[Int], overflow: Boolean
+) extends IntentionBridgeRequest
+private[IntentionModel] final case class CycleBridgeRequest(
+  storage: Long, ports: Vector[(String, Int)], guards: Vector[String]
+) extends IntentionBridgeRequest
+
 /** Serialize the existing boundary IR; callback computation stays in FIRRTL. */
 object IntentionIRMLIR {
   private[IntentionModel] def quote(value: String): String = {
@@ -42,7 +56,7 @@ object IntentionIRMLIR {
     require(models.map(_.id).distinct.size == models.size, "duplicate Storage identity")
     Files.createDirectories(sourceDirectory)
     "module {\n" + models.sortBy(_.id.value).map { ir =>
-      IntentionIR.validate(ir)
+      IntentionIR.validateForExport(ir)
       val values = ir.values.map(v => v.id -> v).toMap
       val lines = scala.collection.mutable.ArrayBuffer.empty[String]
       ir.functions.foreach { function =>
@@ -57,8 +71,6 @@ object IntentionIRMLIR {
           attribute("module_name", quote(function.module)),
           attribute("inputs", array(function.inputs.map(l => dataType(l.`type`)))),
           attribute("output", dataType(function.output.`type`)),
-          attribute("input_classes", array(function.inputClasses.map(quote))),
-          attribute("output_class", quote(function.outputClass)),
           attribute("source_file", quote(file.toAbsolutePath.toString)))
         lines += s"    \"intention.function\"() ({^bb0:}) {${attrs.mkString(", ")}} : () -> () ${location(function.source)}"
       }
@@ -137,7 +149,7 @@ object IntentionIRMLIR {
       }
       val attrs = Vector(
         attribute("sym_name", quote(s"storage_${ir.id.value}")),
-        attribute("id", integer(ir.id.value)), attribute("schema_version", integer(ir.schemaVersion)),
+        attribute("id", integer(ir.id.value)),
         attribute("entries", integer(ir.entries)), attribute("entry", dataType(ir.entry.`type`)),
         attribute("packing", quote(ir.entry.packing)), attribute("clock", signal(ir.clock)),
         attribute("reset", signal(ir.reset.signal)), attribute("synchronous", ir.reset.synchronous.toString),
@@ -149,17 +161,27 @@ object IntentionIRMLIR {
     }.mkString + "}\n"
   }
 
-  private[IntentionModel] def bridge(kind: String, storage: Long, op: Long, function: Long,
-    width: Int, count: Int, parameters: Vector[Int], results: Vector[Int],
-    ports: Vector[(String, Int)], guards: Vector[String], overflow: Boolean): String = {
-    val attrs = Vector(attribute("kind", quote(kind)), attribute("storage", integer(storage)),
-      attribute("op", integer(op)), attribute("function", integer(function)),
-      attribute("width", integer(width)), attribute("count", integer(count)),
-      attribute("parameters", integers(parameters.map(_.toLong))),
-      attribute("results", integers(results.map(_.toLong))), attribute("overflow", overflow.toString),
-      attribute("ports", array(ports.map { case (name, bits) =>
-        s"{name = ${quote(name)}, width = ${integer(bits)}}"
-      })), attribute("guards", array(guards.map(quote))))
-    s"module {\n  \"intention.bridge\"() {${attrs.mkString(", ")}} : () -> ()\n}\n"
+  private[IntentionModel] def bridge(request: IntentionBridgeRequest): String = {
+    val (name, attrs) = request match {
+      case ReadBridgeRequest(storage, op, width) =>
+        "bridge_read" -> Vector(attribute("storage", integer(storage)), attribute("op", integer(op)),
+          attribute("width", integer(width)))
+      case ReadFieldBridgeRequest(storage, op, width) =>
+        "bridge_read_field" -> Vector(attribute("storage", integer(storage)), attribute("op", integer(op)),
+          attribute("width", integer(width)))
+      case BatchBridgeRequest(storage, widths) =>
+        "bridge_batch" -> Vector(attribute("storage", integer(storage)),
+          attribute("widths", integers(widths.map(_.toLong))))
+      case QueryBridgeRequest(storage, op, function, parameters, results, overflow) =>
+        "bridge_query" -> Vector(attribute("storage", integer(storage)), attribute("op", integer(op)),
+          attribute("function", integer(function)), attribute("parameters", integers(parameters.map(_.toLong))),
+          attribute("results", integers(results.map(_.toLong))), attribute("overflow", overflow.toString))
+      case CycleBridgeRequest(storage, ports, guards) =>
+        "bridge_cycle" -> Vector(attribute("storage", integer(storage)),
+          attribute("ports", array(ports.map { case (port, bits) =>
+            s"{name = ${quote(port)}, width = ${integer(bits)}}"
+          })), attribute("guards", array(guards.map(quote))))
+    }
+    s"module {\n  \"intention.$name\"() {${attrs.mkString(", ")}} : () -> ()\n}\n"
   }
 }

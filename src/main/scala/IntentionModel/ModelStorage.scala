@@ -316,7 +316,8 @@ class IntentionReadBridge(width: Int, storageId: IntentionId, opId: OpId, field:
   extends BlackBox with HasBlackBoxInline {
   require(width > 0, "DPI read width must be positive")
   private val bridge = IntentionFunctionCompiler.bridge(
-    if (field) "read_field" else "read", storageId.value, op = opId.value, width = width)
+    if (field) ReadFieldBridgeRequest(storageId.value, opId.value, width)
+    else ReadBridgeRequest(storageId.value, opId.value, width))
   override def desiredName: String = bridge.name
   val io = IO(new Bundle {
     val epoch = Input(Bool())
@@ -339,8 +340,7 @@ private[IntentionModel] class IntentionReadBatchIO(widths: Vector[Int]) extends 
 private[IntentionModel] class IntentionReadBatchBridge(widths: Vector[Int], storageId: IntentionId)
   extends BlackBox with HasBlackBoxInline {
   require(widths.nonEmpty && widths.forall(_ > 0), "DPI read widths must be positive")
-  private val bridge = IntentionFunctionCompiler.bridge("batch", storageId.value,
-    count = widths.size, results = widths)
+  private val bridge = IntentionFunctionCompiler.bridge(BatchBridgeRequest(storageId.value, widths))
   override def desiredName: String = bridge.name
   val io = IO(new IntentionReadBatchIO(widths))
   setInline(s"$desiredName.sv", bridge.source)
@@ -374,8 +374,7 @@ class IntentionCycleBridge(
   private val arguments = IntentionDPIEmitter.cyclePins(widths, extras)
   private val guards = (if (initialized) Vector("reset") else Vector.empty) ++
     widths.indices.map(i => s"guard_$i") ++ extraGuards
-  private val bridge = IntentionFunctionCompiler.bridge("cycle", storageId.value,
-    ports = arguments, guards = guards)
+  private val bridge = IntentionFunctionCompiler.bridge(CycleBridgeRequest(storageId.value, arguments, guards))
   override def desiredName: String = bridge.name
   val io = IO(new IntentionCycleIO(widths, extras))
   setInline(s"$desiredName.sv", bridge.source)
@@ -490,7 +489,7 @@ object IntentionModelStage {
   }
 
   private[IntentionModel] def artifacts(models: Vector[IntentionIR], build: Path): Unit = {
-    val generated = build.resolve("generated-src")
+    val generated = build.resolve("generated-src").resolve("intention")
     IntentionDPIEmitter.emit(models, generated)
   }
 

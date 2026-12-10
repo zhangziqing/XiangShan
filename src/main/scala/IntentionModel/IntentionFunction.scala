@@ -17,15 +17,13 @@ final case class IntentionFunction(
   source: SourceLoc,
   inputs: Vector[EntryLayout],
   output: EntryLayout,
-  inputClasses: Vector[String],
-  outputClass: String,
   body: String
 )
 
 private[IntentionModel] final case class IntentionFunctionCaptureAnnotation(
   id: FunctionId, module: String, source: SourceLoc,
   inputs: Vector[EntryLayout], output: EntryLayout,
-  inputClasses: Vector[String], outputClass: String, session: IntentionIRSession
+  session: IntentionIRSession
 ) extends NoTargetAnnotation with Unserializable
 
 /** Instantiated synchronously at the Storage API call. The callback executes once,
@@ -62,7 +60,7 @@ private[IntentionModel] class IntentionFunctionModule[T <: Data, R <: Data](
   result := normalized.asUInt
   annotate(new ChiselAnnotation {
     def toFirrtl = IntentionFunctionCaptureAnnotation(id, IntentionFunctionModule.this.name, source,
-      layouts, resultLayout, prototypes.map(_.getClass.getName), resultType.getClass.getName, session)
+      layouts, resultLayout, session)
   })
 }
 
@@ -80,7 +78,7 @@ class IntentionFunctionPhase extends Phase {
       val module = modules(a.module).asInstanceOf[firrtl.ir.Module]
       val original = firrtl.ir.Circuit(firrtl.ir.NoInfo, Seq(module), module.name).serialize
       a.session.recordFunction(IntentionFunction(a.id, a.module, a.source,
-        a.inputs, a.output, a.inputClasses, a.outputClass, original))
+        a.inputs, a.output, original))
     }
     annotations.flatMap {
       case _: IntentionFunctionCaptureAnnotation => Seq.empty
