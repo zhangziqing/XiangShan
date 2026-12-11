@@ -70,8 +70,9 @@ class XiangShanStage extends ChiselStage {
       case Some(option) =>
         val build = annotations.collectFirst { case TargetDirAnnotation(path) => Paths.get(path) }
           .getOrElse(Paths.get("."))
-        IntentionModelStage.withBackend(option, build) { _ =>
-          pm.transform(annotations.filterNot(_.isInstanceOf[IntentionBackendAnnotation]))
+        IntentionModelStage.withBackend(option, build) { session =>
+          pm.transform(annotations.filterNot(_.isInstanceOf[IntentionBackendAnnotation]) ++
+            IntentionModelStage.compilation(session, build, option.backend))
         }
     }
   }

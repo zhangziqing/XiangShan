@@ -5,15 +5,11 @@ import chisel3.Data._
 import chisel3._
 import chisel3.experimental.{annotate, ChiselAnnotation}
 import chisel3.stage.ChiselGeneratorAnnotation
-import chisel3.util.HasBlackBoxInline
 import circt.stage.FirtoolOption
 import firrtl.annotations.{Annotation, NoTargetAnnotation}
 import firrtl.options.{HasShellOptions, ShellOption, Unserializable}
-import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Path, Paths}
-import scala.collection.immutable.ListMap
+import java.nio.file.Path
 import scala.collection.mutable.ArrayBuffer
-import scala.jdk.CollectionConverters._
 import utils.QueueModel.{FieldOf, IntentionCallback, Storage, IntentionFunctionCapture}
 
 /** Software implementation selected by the generation scope for Storage calls.
@@ -45,10 +41,6 @@ class ModelStorage[T <: Data](
   }
   private val builder = new IntentionIRBuilder(session.allocate(), entries, layout, initial)
   private val wires = ArrayBuffer.empty[UInt]
-  private val reads = ArrayBuffer.empty[IntentionReadBridge]
-  private val functionQueries = ArrayBuffer.empty[IntentionFunctionQueryBridge]
-  private val batchReads = ArrayBuffer.empty[(ValueId, UInt)]
-  private val connections = ArrayBuffer.empty[(Data, Data)]
 
   private def source: SourceLoc = {
     val frame = Thread.currentThread().getStackTrace.find { f =>
@@ -79,18 +71,8 @@ class ModelStorage[T <: Data](
     context()
     val capturedIndex = address(index)
     val width = prototype.getWidth
-    val value = readBridge match {
-      case IntentionReadBridgeMode.PerRead =>
-        val bridge = Module(new IntentionReadBridge(width, builder.id, builder.nextOp, path.nonEmpty))
-        bridge.io.index := index
-        reads += bridge
-        bridge.io.value
-      case IntentionReadBridgeMode.PerStorage =>
-        val result = Wire(UInt(width.W))
-        wires += result
-        batchReads += capturedIndex -> result
-        result
-    }
+    val value = Wire(UInt(width.W))
+    wires += value
     builder.read(capturedIndex, value, path, location)
     value.asTypeOf(prototype).readOnly
   }
@@ -151,20 +133,26 @@ class ModelStorage[T <: Data](
       case _ => throw new IllegalArgumentException("CAM parameter must be Data, a tuple of Data, or an immutable Scala scalar")
     }
   }
-  private def queryFunction(
-    function: FunctionId, params: Vector[ValueId], types: Vector[IntentionType],
-    enabled: Option[ValueId] = None, checkOverflow: Boolean = false
+  private def queryResults(
+    types: Vector[IntentionType], checkOverflow: Boolean = false
   ): Vector[UInt] = {
-    val bridge = Module(new IntentionFunctionQueryBridge(builder.id, builder.nextOp, function,
-      params.map(builder.data(_).getWidth), types.map(EntryLayout.width), checkOverflow))
-    functionQueries += bridge
-    // Use the caller's clock, reset and when scope, just like RegStorage.camRead.
-    if (checkOverflow) chisel3.assert(!bridge.io.overflow, "camRead hit count exceeds maxHits")
-    val active = enabled.getOrElse(capture(true.B.asUInt, 1, UIntType(1)))
-    connections += bridge.io.active -> builder.data(active)
-    params.zipWithIndex.foreach { case (value, i) => connections += bridge.io.parameter(i) -> builder.data(value) }
-    types.indices.map(bridge.io.value).toVector
+    val results = types.map { tpe =>
+      val result = Wire(UInt(EntryLayout.width(tpe).W))
+      wires += result
+      result
+    }
+    if (checkOverflow) {
+      val overflow = Wire(UInt(1.W))
+      wires += overflow
+      val op = builder.nextOp.value
+      annotate(new ChiselAnnotation {
+        def toFirrtl = IntentionOverflowAnnotation(overflow.toAbsoluteTarget, builder.id.value, op)
+      })
+      chisel3.assert(!overflow.asBool, "camRead hit count exceeds maxHits")
+    }
+    results
   }
+
   private def capturedFunction[D <: Data, R <: Data](
     input: D, captured: IntentionFunctionCapture[D, R], normalize: Option[() => R], location: SourceLoc
   ): (FunctionId, Vector[ValueId], R) = {
@@ -198,7 +186,7 @@ class ModelStorage[T <: Data](
     val location = source
     val (fid, params, prototype) = capturedFunction(gen, captured, None, location)
     val tpe = EntryLayout.fromData(prototype).`type`
-    val results = queryFunction(fid, params, Vector.fill(entries)(tpe))
+    val results = queryResults(Vector.fill(entries)(tpe))
     builder.foreach(fid, params, results.map(x => x: Data), tpe, location)
     results.map(_.asTypeOf(prototype).readOnly)
   }
@@ -209,7 +197,7 @@ class ModelStorage[T <: Data](
     val location = source
     val (fid, params, prototype) = capturedFunction(field.select(gen.cloneType), captured, None, location)
     val tpe = EntryLayout.fromData(prototype).`type`
-    val results = queryFunction(fid, params, Vector.fill(entries)(tpe))
+    val results = queryResults(Vector.fill(entries)(tpe))
     builder.foreach(fid, params, results.map(x => x: Data), tpe, location, Some(EntryLayout.path(field.path)))
     results.map(_.asTypeOf(prototype).readOnly)
   }
@@ -227,7 +215,7 @@ class ModelStorage[T <: Data](
         Vector.fill(n)(Vector(layout.`type`, UIntType(1))).flatten
     }
     val active = enabled.map(e => capture(e.asUInt, 1, UIntType(1)))
-    val results = queryFunction(fid, params, types, active, query.isInstanceOf[ReadMatches])
+    val results = queryResults(types, checkOverflow = query.isInstanceOf[ReadMatches])
     builder.camQuery(query, fid, params,
       results.zip(types).map { case (d, t) => (d: Data) -> t }, location, active)
     results
@@ -260,39 +248,9 @@ class ModelStorage[T <: Data](
     recordCamWrite(f, param, field.select(gen.cloneType), content, Some(EntryLayout.path(field.path)), source)
 
   owner.registerIntentionCallback(() => {
-    val ports = builder.writes
-    val widths = ports.map(port => builder.data(port.index).getWidth -> builder.data(port.value).getWidth)
-    val callbackInputs = IntentionDPIEmitter.callbackOperands(builder.operations)
-    val extraWidths = callbackInputs.map { case (name, value) => name -> builder.data(value).getWidth }
-    val cycle = Module(new IntentionCycleBridge(builder.id, widths, initial != UnspecifiedInitialState,
-      extraWidths, IntentionDPIEmitter.callbackGuards(builder.operations)))
-    callbackInputs.foreach { case (name, value) => connections += cycle.io.extra(name) -> builder.data(value) }
-    cycle.io.clock := clock
-    // Preserve the source reset type; only the co-sim bridge samples its level.
-    // This deliberately models AsyncReset at clock edges, not at reset edges.
-    cycle.io.reset := reset.asBool
-    ports.zipWithIndex.foreach { case (port, i) =>
-      connections ++= Seq(cycle.io.guard(i) -> builder.data(port.guard),
-        cycle.io.index(i) -> builder.data(port.index), cycle.io.value(i) -> builder.data(port.value))
-    }
-    reads.foreach(r => connections += r.io.epoch -> cycle.io.epoch)
-    functionQueries.foreach(r => connections += r.io.epoch -> cycle.io.epoch)
-    if (batchReads.nonEmpty) {
-      val batch = Module(new IntentionReadBatchBridge(
-        batchReads.map(_._2.getWidth).toVector, builder.id))
-      connections += batch.io.epoch -> cycle.io.epoch
-      batchReads.zipWithIndex.foreach { case ((index, result), i) =>
-        connections ++= Seq(batch.io.index(i) -> builder.data(index), result -> batch.io.value(i))
-      }
-    }
     builder.closeCapture()
     annotate(new ChiselAnnotation {
-      def toFirrtl: Annotation = IntentionWiringAnnotation(owner.name,
-        wires.map(_.toTarget.ref).toVector, (reads.map(_.instanceName) ++ functionQueries.map(_.instanceName)).toVector,
-        reads.map(_.io.index.toRelativeTarget(Some(owner))).toVector,
-        connections.map { case (sink, src) =>
-          sink.toRelativeTarget(Some(owner)) -> src.toRelativeTarget(Some(owner))
-        }.toVector)
+      def toFirrtl: Annotation = IntentionWiringAnnotation(owner.name, wires.map(_.toTarget.ref).toVector)
     })
     annotate(new ChiselAnnotation {
       def toFirrtl: Annotation = IntentionPendingIRAnnotation(() => {
@@ -311,150 +269,6 @@ sealed trait IntentionReadBridgeMode
 object IntentionReadBridgeMode {
   case object PerRead extends IntentionReadBridgeMode
   case object PerStorage extends IntentionReadBridgeMode
-}
-
-/** One pure current-state query per source read, independent of entry count. */
-class IntentionReadBridge(width: Int, storageId: IntentionId, opId: OpId, field: Boolean = false)
-  extends BlackBox with HasBlackBoxInline {
-  require(width > 0, "DPI read width must be positive")
-  private val bridge = IntentionFunctionCompiler.bridge(ujson.Obj(
-    "kind" -> (if (field) "read_field" else "read"),
-    "storage" -> storageId.value, "op" -> opId.value, "width" -> width))
-  override def desiredName: String = bridge.name
-  val io = IO(new Bundle {
-    val epoch = Input(Bool())
-    val index = Input(UInt(64.W))
-    val value = Output(UInt(width.W))
-  })
-  setInline(s"$desiredName.sv", bridge.source)
-}
-
-private[IntentionModel] class IntentionReadBatchIO(widths: Vector[Int]) extends Record {
-  val elements = ListMap((Seq("epoch" -> Input(Bool())) ++ widths.indices.flatMap(i => Seq(
-    s"index_$i" -> Input(UInt(64.W)), s"value_$i" -> Output(UInt(widths(i).W))
-  ))): _*)
-  def epoch: Bool = elements("epoch").asInstanceOf[Bool]
-  def index(i: Int): UInt = elements(s"index_$i").asInstanceOf[UInt]
-  def value(i: Int): UInt = elements(s"value_$i").asInstanceOf[UInt]
-}
-
-/** All read sites share one query boundary. Any address change refreshes every port. */
-private[IntentionModel] class IntentionReadBatchBridge(widths: Vector[Int], storageId: IntentionId)
-  extends BlackBox with HasBlackBoxInline {
-  require(widths.nonEmpty && widths.forall(_ > 0), "DPI read widths must be positive")
-  private val bridge = IntentionFunctionCompiler.bridge(ujson.Obj(
-    "kind" -> "batch", "storage" -> storageId.value, "count" -> widths.size,
-    "results" -> ujson.Arr.from(widths)))
-  override def desiredName: String = bridge.name
-  val io = IO(new IntentionReadBatchIO(widths))
-  setInline(s"$desiredName.sv", bridge.source)
-}
-
-class IntentionCycleIO(widths: Vector[(Int, Int)], extras: Vector[(String, Int)] = Vector.empty) extends Record {
-  val elements = ListMap((Seq(
-    "clock" -> Input(Clock()), "reset" -> Input(Bool()),
-    "epoch" -> Output(Bool())
-  ) ++ widths.zipWithIndex.flatMap { case ((index, value), i) => Seq(
-    s"guard_$i" -> Input(Bool()), s"index_$i" -> Input(UInt(index.W)), s"value_$i" -> Input(UInt(value.W))
-  ) } ++ extras.map { case (name, width) => name -> Input(UInt(width.W)) }): _*)
-  def extra(name: String): UInt = elements(name).asInstanceOf[UInt]
-  def clock: Clock = elements("clock").asInstanceOf[Clock]
-  def reset: Bool = elements("reset").asInstanceOf[Bool]
-  def epoch: Bool = elements("epoch").asInstanceOf[Bool]
-  def guard(i: Int): Bool = elements(s"guard_$i").asInstanceOf[Bool]
-  def index(i: Int): UInt = elements(s"index_$i").asInstanceOf[UInt]
-  def value(i: Int): UInt = elements(s"value_$i").asInstanceOf[UInt]
-}
-
-/** Computes an unpublished state version at the edge; NBA switches read visibility.
-  * Reads using the old epoch remain stable until downstream registers sample.
-  * Reset is sampled only at a clock edge, even when its source is asynchronous.
-  */
-class IntentionCycleBridge(
-  storageId: IntentionId, widths: Vector[(Int, Int)], initialized: Boolean,
-  extras: Vector[(String, Int)] = Vector.empty, extraGuards: Vector[String] = Vector.empty
-)
-  extends BlackBox with HasBlackBoxInline {
-  private val arguments = IntentionDPIEmitter.cyclePins(widths, extras)
-  private val guards = (if (initialized) Vector("reset") else Vector.empty) ++
-    widths.indices.map(i => s"guard_$i") ++ extraGuards
-  private val bridge = IntentionFunctionCompiler.bridge(ujson.Obj(
-    "kind" -> "cycle", "storage" -> storageId.value,
-    "ports" -> ujson.Arr.from(arguments.map { case (name, width) => ujson.Obj("name" -> name, "width" -> width) }),
-    "guards" -> ujson.Arr.from(guards)))
-  override def desiredName: String = bridge.name
-  val io = IO(new IntentionCycleIO(widths, extras))
-  setInline(s"$desiredName.sv", bridge.source)
-}
-
-/** Bind captured source operands and submit sealed descriptors to CIRCT. */
-object IntentionDPIEmitter {
-
-  /** Declare named logical pins; CIRCT prepares the positional DPI signature. */
-  private[IntentionModel] def cyclePins(
-    writes: Vector[(Int, Int)], extras: Vector[(String, Int)]
-  ): Vector[(String, Int)] = {
-    val arguments = Vector("reset" -> 1) ++ writes.zipWithIndex.flatMap { case ((index, value), i) =>
-      Vector(s"guard_$i" -> 1, s"index_$i" -> index, s"value_$i" -> value)
-    } ++ extras
-    require(arguments.map(_._1).distinct.size == arguments.size, "duplicate cycle argument")
-    require(arguments.forall { case (_, width) => width > 0 },
-      "cycle operand width must be positive")
-    arguments
-  }
-
-  private[IntentionModel] def callbackOperands(operations: Vector[IntentionOperation]): Vector[(String, ValueId)] =
-    operations.flatMap {
-      case UpdateOp(id, _, guard, _, params, _) =>
-        Vector(s"function_guard_${id.value}" -> guard.value) ++
-          params.zipWithIndex.map { case (p, i) => s"function_parameter_${id.value}_$i" -> p.value }
-      case UpdateFieldOp(id, _, guard, _, _, params, _) =>
-        Vector(s"function_guard_${id.value}" -> guard.value) ++
-          params.zipWithIndex.map { case (p, i) => s"function_parameter_${id.value}_$i" -> p.value }
-      case CamWriteOp(id, _, guard, _, params, _, value, _) =>
-        Vector(s"function_guard_${id.value}" -> guard.value) ++
-          params.zipWithIndex.map { case (p, i) => s"function_parameter_${id.value}_$i" -> p.value } :+
-          (s"function_value_${id.value}" -> value.value)
-      case _ => Vector.empty
-    }
-
-  private[IntentionModel] def callbackGuards(operations: Vector[IntentionOperation]): Vector[String] = operations.collect {
-    case op: UpdateOp => s"function_guard_${op.id.value}"
-    case op: UpdateFieldOp => s"function_guard_${op.id.value}"
-    case op: CamWriteOp => s"function_guard_${op.id.value}"
-  }
-
-  def cpp(models: Vector[IntentionIR]): String =
-    IntentionFunctionArtifacts.compile(models).files.toMap.apply("storage_dpi.cpp")
-
-  def emit(models: Vector[IntentionIR], directory: Path): Unit =
-    IntentionFunctionArtifacts.emit(IntentionFunctionArtifacts.compile(models), directory)
-}
-
-/** Validate generated artifacts or regenerate C++ from saved JSON descriptors. */
-object IntentionDescriptorMain {
-  def main(args: Array[String]): Unit = {
-    require(args.length == 2 && Set("--check", "--emit")(args(0)),
-      "Usage: IntentionDescriptorMain (--check|--emit) <generated-src-directory>")
-    val directory = Paths.get(args(1))
-    val stream = Files.newDirectoryStream(directory, "storage-*.json")
-    val files = try stream.iterator().asScala.toVector.sortBy(_.getFileName.toString) finally stream.close()
-    val descriptors = files.map { file =>
-      val text = new String(Files.readAllBytes(file), UTF_8)
-      val id = IntentionIRJson.readId(text)
-      require(file.getFileName.toString == s"storage-${id.value}.json", "descriptor filename/ID mismatch")
-      ujson.read(text)
-    }
-    val compiled = IntentionFunctionArtifacts.compileDescriptors(ujson.Arr.from(descriptors))
-    if (args(0) == "--check") IntentionFunctionArtifacts.check(compiled, directory)
-    else IntentionFunctionArtifacts.emit(compiled, directory)
-    println(s"${if (args(0) == "--check") "Validated" else "Generated"} CIRCT artifacts for ${descriptors.size} storages")
-  }
-}
-
-/** Compatibility entry point for saved descriptor artifacts. */
-object StorageDescriptorMain {
-  def main(args: Array[String]): Unit = IntentionDescriptorMain.main(args)
 }
 
 sealed trait IntentionBackend
@@ -485,8 +299,7 @@ object IntentionBackendAnnotation extends HasShellOptions {
 }
 
 object IntentionModelStage {
-  /** Generate the same module source for either target. The stage owns the
-    * backend scope, session, instance IDs and software artifact emission.
+  /** Run the stage with the selected Storage backend; firtool emits the C++ artifacts.
     */
   def emit(
     generator: () => RawModule,
@@ -498,15 +311,16 @@ object IntentionModelStage {
       (new top.XiangShanStage).execute(
         Array("--target", "systemverilog", "--target-dir", build.toString),
         Seq(ChiselGeneratorAnnotation(generator), FirtoolOption("--split-verilog"),
-          FirtoolOption(s"-o=${build.resolve("rtl")}")))
+          FirtoolOption(s"-o=${build.resolve("rtl")}")) ++ compilation(session, build, backend))
       session.models
     }
   }
 
-  private[IntentionModel] def artifacts(models: Vector[IntentionIR], build: Path): Unit = {
-    val generated = build.resolve("generated-src")
-    IntentionDPIEmitter.emit(models, generated)
-  }
+  def compilation(session: IntentionIRSession, build: Path, backend: IntentionBackend): Seq[Annotation] =
+    backend match {
+      case IntentionBackend.RTL => Seq.empty
+      case IntentionBackend.CoSim(mode) => Seq(IntentionCompilationAnnotation(session, build, mode))
+    }
 
   /** Called around the complete stage pipeline so conversion seals the same
     * session that allocated all nested storage instances.
@@ -521,8 +335,6 @@ object IntentionModelStage {
             new ModelStorage(gen, entries, initial, readBridge)(session)
         }
     }
-    val result = Storage.withBackend(implementation)(generate(session))
-    if (option.backend != IntentionBackend.RTL) artifacts(session.models, build)
-    result
+    Storage.withBackend(implementation)(generate(session))
   }
 }
