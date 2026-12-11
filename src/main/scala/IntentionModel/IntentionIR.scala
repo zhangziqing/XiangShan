@@ -115,52 +115,28 @@ final case class IntentionIR(
 )
 
 object IntentionIR {
-  /** Check references and ordering required by the text serializer. */
+  /** Check the serializer invariants that the emitted MLIR cannot carry. */
   def validateForExport(ir: IntentionIR): Unit = {
     require(ir.entry == EntryLayout.get(ir.entry.`type`), "inconsistent entry layout or packing")
-    require(ir.values.map(_.id).distinct.size == ir.values.size, "duplicate value ID")
     val values = ir.values.map(v => v.id -> v).toMap
-    require(ir.functions.map(_.id).distinct.size == ir.functions.size, "duplicate function ID")
-    require(ir.operations.map(_.ordinal) == ir.operations.indices.toVector,
-      "non-contiguous operation order")
-    val functions = ir.functions.map(f => f.id -> f).toMap
     val resultOwners = scala.collection.mutable.Map.empty[ValueId, OpId]
-    def checkValue(id: ValueId): Unit = require(values.contains(id), s"unresolved value $id")
-    def checkFunction(id: FunctionId): Unit = require(functions.contains(id), s"unresolved function $id")
-    def checkResults(owner: OpId, ids: Vector[ValueId]): Unit = ids.foreach { id =>
-      checkValue(id)
-      require(resultOwners.put(id, owner).isEmpty, "multiply defined operation result")
+    def recordResults(owner: OpId, ids: Vector[ValueId]): Unit = ids.foreach { id =>
+      require(values.contains(id), s"unresolved value $id")
+      resultOwners(id) = owner
     }
-    ir.operations.foreach { op =>
-      op match {
-        case ReadOp(owner, _, index, result, _) =>
-          checkValue(index.value); checkResults(owner, Vector(result))
-        case ReadFieldOp(owner, _, index, _, result, _) =>
-          checkValue(index.value); checkResults(owner, Vector(result))
-        case WriteOp(_, _, guard, index, value, _) =>
-          checkValue(guard.value); checkValue(index.value); checkValue(value.value)
-        case WriteFieldOp(_, _, guard, index, _, value, _) =>
-          checkValue(guard.value); checkValue(index.value); checkValue(value.value)
-        case CamQueryOp(owner, _, _, function, params, results, _, enabled) =>
-          checkFunction(function); params.foreach(p => checkValue(p.value)); enabled.foreach(g => checkValue(g.value))
-          checkResults(owner, results)
-        case CamWriteOp(_, _, guard, function, params, _, value, _) =>
-          checkValue(guard.value); checkFunction(function); params.foreach(p => checkValue(p.value)); checkValue(value.value)
-        case UpdateOp(_, _, guard, function, params, _) =>
-          checkValue(guard.value); checkFunction(function); params.foreach(p => checkValue(p.value))
-        case UpdateFieldOp(_, _, guard, _, function, params, _) =>
-          checkValue(guard.value); checkFunction(function); params.foreach(p => checkValue(p.value))
-        case ForeachFieldOp(owner, _, _, function, params, results, _) =>
-          checkFunction(function); params.foreach(p => checkValue(p.value)); checkResults(owner, results)
-        case ForeachOp(owner, _, function, params, results, _) =>
-          checkFunction(function); params.foreach(p => checkValue(p.value)); checkResults(owner, results)
-      }
-    }
-    ir.values.foreach { v => v.binding match {
-      case ReadResultValue(op, _) =>
-        require(resultOwners.get(v.id).contains(op), "orphaned or mismatched result anchor")
+    ir.operations.foreach {
+      case ReadOp(owner, _, _, result, _) => recordResults(owner, Vector(result))
+      case ReadFieldOp(owner, _, _, _, result, _) => recordResults(owner, Vector(result))
+      case CamQueryOp(owner, _, _, _, _, results, _, _) => recordResults(owner, results)
+      case ForeachFieldOp(owner, _, _, _, _, results, _) => recordResults(owner, results)
+      case ForeachOp(owner, _, _, _, results, _) => recordResults(owner, results)
       case _ => ()
-    } }
+    }
+    ir.values.foreach {
+      case IntentionValue(id, _, ReadResultValue(op, _)) =>
+        require(resultOwners.get(id).contains(op), "orphaned or mismatched result anchor")
+      case _ => ()
+    }
   }
 }
 
