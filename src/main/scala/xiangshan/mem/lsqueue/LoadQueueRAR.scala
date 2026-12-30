@@ -20,7 +20,7 @@ import chisel3._
 import chisel3.experimental.BundleLiterals._
 import chisel3.util._
 import utils._
-import utils.QueueModel.{FieldOf, IntentionCallback, Storage}
+import utils.QueueModel.{FieldOf, Storage}
 import utility._
 import xiangshan._
 import xiangshan.backend.rob.RobPtr
@@ -37,7 +37,6 @@ class LoadQueueRAREntry(implicit p: Parameters) extends XSBundle {
 }
 
 class LoadQueueRAR(implicit p: Parameters) extends XSModule
-  with IntentionCallback
   with HasDCacheParameters
   with HasCircularQueuePtrHelper
   with HasLoadHelper

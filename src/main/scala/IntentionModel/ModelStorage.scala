@@ -3,14 +3,14 @@ package IntentionModel
 
 import chisel3.Data._
 import chisel3._
-import chisel3.experimental.{annotate, ChiselAnnotation}
+import chisel3.experimental.{annotate, ChiselAnnotation, ChiselMultiAnnotation}
 import circt.stage.FirtoolOption
 import firrtl.AnnotationSeq
 import firrtl.annotations.Annotation
 import firrtl.options.{HasShellOptions, ShellOption}
 import java.nio.file.Path
 import scala.collection.mutable.ArrayBuffer
-import utils.QueueModel.{FieldOf, IntentionCallback, Storage, IntentionFunctionCapture}
+import utils.QueueModel.{FieldOf, Storage, IntentionFunctionCapture}
 
 /** Software implementation selected by the generation scope for Storage calls.
   * Bool and AsyncReset inputs are both sampled at the storage clock's rising edge.
@@ -26,8 +26,8 @@ class ModelStorage[T <: Data](
   implicit session: IntentionSession
 ) extends Storage[T](entries) {
   private val owner = Module.currentModule match {
-    case Some(module: IntentionCallback) => module
-    case _ => throw new IllegalArgumentException("ModelStorage requires an IntentionCallback module")
+    case Some(module: Module) => module
+    case _ => throw new IllegalArgumentException("ModelStorage requires a clocked Module")
   }
   private val clock = Module.clock
   private val reset = Module.reset
@@ -39,7 +39,7 @@ class ModelStorage[T <: Data](
       require(values.size == entries, "initial contents must describe every entry")
       chisel3.IntentionLiteral.initial(values, layout)
   }
-  private val builder = new IntentionIRBuilder(session.allocate(), entries, layout, initial)
+  private val builder = new StorageIRBuilder(session.allocate(), entries, layout, initial)
   private val wires = ArrayBuffer.empty[UInt]
   StorageBackend.firtoolOptions(readBridge).foreach(session.addFirtoolOption)
 
@@ -241,21 +241,29 @@ class ModelStorage[T <: Data](
   override final def camWrite[P, D <: Data](f: (T, P) => Bool, param: P, field: FieldOf[T, D], content: D): Unit =
     recordCamWrite(f, param, field.select(gen.cloneType), content, Some(EntryLayout.path(field.path)), source)
 
-  owner.registerIntentionCallback(() => {
-    builder.closeCapture()
-    annotate(new ChiselAnnotation {
-      def toFirrtl: Annotation = IntentionWiringAnnotation(owner.name, wires.map(_.toTarget.ref).toVector, Some(session))
-    })
-    annotate(new ChiselAnnotation {
-      def toFirrtl: Annotation = IntentionPendingCaptureAnnotation(session, () => {
-        val ir = builder.seal(owner.toAbsoluteTarget.serialize,
+  annotate(new ChiselMultiAnnotation {
+    def toFirrtl: Seq[Annotation] = {
+      builder.closeCapture()
+      val wiring =
+        if (wires.nonEmpty)
+          Seq(IntentionWiringAnnotation(owner.name, wires.map(_.toTarget.ref).toVector, Some(session)))
+        else Seq.empty
+      val pending = IntentionPendingCaptureAnnotation(session, () => {
+        val ir = builder.seal(
+          owner.toAbsoluteTarget.serialize,
           SignalRef(clock.toAbsoluteTarget.serialize, UIntType(1)),
-          ResetSpec(SignalRef(reset.toAbsoluteTarget.serialize, UIntType(1)),
-            synchronous = true, activeHigh = true),
-          data => SignalRef(data.toAbsoluteTarget.serialize, UIntType(data.getWidth)), session.functions)
+          ResetSpec(
+            SignalRef(reset.toAbsoluteTarget.serialize, UIntType(1)),
+            synchronous = true,
+            activeHigh = true
+          ),
+          data => SignalRef(data.toAbsoluteTarget.serialize, UIntType(data.getWidth)),
+          session.functions
+        )
         session.record(ir)
       })
-    })
+      wiring :+ pending
+    }
   })
 }
 
@@ -324,11 +332,11 @@ object StorageModelStage {
     buildDirectory: Path,
     backend: StorageBackend = StorageBackend.RTL,
     extraAnnotations: AnnotationSeq = Seq.empty
-  ): Vector[IntentionIR] =
+  ): Vector[StorageIR] =
     IntentionStage.emit(
       generator,
       buildDirectory,
       scopes = Seq(StorageBackendAnnotation(backend)),
       extraAnnotations = extraAnnotations
-    ).collect { case ir: IntentionIR => ir }
+    ).collect { case ir: StorageIR => ir }
 }
