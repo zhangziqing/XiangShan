@@ -2,25 +2,13 @@
 package IntentionModel
 
 import chisel3._
-import firrtl.AnnotationSeq
-import firrtl.annotations.{NoTargetAnnotation, ReferenceTarget, SingleTargetAnnotation}
-import firrtl.options.Unserializable
-import firrtl.options.{Dependency, Phase}
-import firrtl.stage.FirrtlCircuitAnnotation
+import firrtl.annotations.{ReferenceTarget, SingleTargetAnnotation}
+import java.nio.file.Path
 import scala.collection.mutable.ArrayBuffer
 import utils.QueueModel.FieldOf
 
-final case class IntentionId(value: Long)
 final case class OpId(value: Int)
 final case class ValueId(value: Int)
-final case class SourceLoc(file: String, line: Int, column: Option[Int] = None)
-
-sealed trait IntentionType
-final case class UIntType(width: Int) extends IntentionType
-final case class SIntType(width: Int) extends IntentionType
-/** Fields follow Chisel getElements order, from least to most significant. */
-final case class BundleType(fields: Vector[(String, IntentionType)]) extends IntentionType
-final case class VecType(size: Int, element: IntentionType) extends IntentionType
 
 sealed trait FieldStep
 final case class BundleField(name: String) extends FieldStep
@@ -35,19 +23,12 @@ final case class EntryLayout(
   packing: String
 )
 
-/** A source-level, elaborated FIRRTL target, before lowering or renaming. */
-final case class SignalRef(target: String, tpe: IntentionType)
 sealed trait ValueBinding
 final case class SignalValue(signal: SignalRef) extends ValueBinding
 final case class ConstantValue(bits: BigInt) extends ValueBinding
 final case class ReadResultValue(op: OpId, signal: SignalRef) extends ValueBinding
 final case class IntentionValue(id: ValueId, tpe: IntentionType, binding: ValueBinding)
 final case class Operand(value: ValueId)
-/** Reset semantics of the executable model, with the source signal's identity.
-  * A clock-sampled model uses synchronous=true even for an AsyncReset source;
-  * this flag describes model timing rather than the source signal's reset type.
-  */
-final case class ResetSpec(signal: SignalRef, synchronous: Boolean, activeHigh: Boolean)
 sealed trait InitialState
 case object UnspecifiedInitialState extends InitialState
 /** Reset values are unsigned bit patterns at the selected scalar field's width. */
@@ -112,7 +93,10 @@ final case class IntentionIR(
   values: Vector[IntentionValue],
   operations: Vector[IntentionOperation],
   functions: Vector[IntentionFunction] = Vector.empty
-)
+) extends CapturedIntention {
+  override def validateForExport(): Unit = IntentionIR.validateForExport(this)
+  override def encodeMLIR(sourceDirectory: Path): String = IntentionIRMLIR.encodeOne(this, sourceDirectory)
+}
 
 object IntentionIR {
   /** Check the serializer invariants that the emitted MLIR cannot carry. */
@@ -143,18 +127,7 @@ object IntentionIR {
 object EntryLayout {
   val Packing = "chisel-asUInt-lsb-first-v1"
 
-  def width(tpe: IntentionType): Int = tpe match {
-    case UIntType(w) => require(w > 0, "UInt width must be positive"); w
-    case SIntType(w) => require(w > 0, "SInt width must be positive"); w
-    case BundleType(fields) =>
-      require(fields.nonEmpty, "empty bundles are unsupported")
-      require(fields.map(_._1).distinct.size == fields.size, "duplicate bundle fields")
-      require(fields.forall(_._1.nonEmpty), "empty field name")
-      fields.foldLeft(0)((n, f) => Math.addExact(n, width(f._2)))
-    case VecType(size, element) =>
-      require(size > 0, "empty vectors are unsupported")
-      Math.multiplyExact(size, width(element))
-  }
+  def width(tpe: IntentionType): Int = IntentionType.width(tpe)
 
   def get(shape: IntentionType): EntryLayout = {
     def flatten(tpe: IntentionType, path: Vector[FieldStep], offset: Int): Vector[EntryField] = tpe match {
@@ -175,21 +148,7 @@ object EntryLayout {
     EntryLayout(shape, total, flatten(shape, Vector.empty, 0), Packing)
   }
 
-  def fromData(data: Data): EntryLayout = {
-    def shape(d: Data): IntentionType = d match {
-      case u: UInt => UIntType(u.getWidth)
-      case s: SInt => SIntType(s.getWidth)
-      case b: Bundle => BundleType(b.elements.toVector.map { case (name, child) => name -> shape(child) })
-      case v: Vec[_] =>
-        require(v.length > 0, "empty vectors are unsupported")
-        val element = shape(v(0))
-        require(v.getElements.forall(d => shape(d) == element), "heterogeneous vector")
-        VecType(v.length, element)
-      case _: Record => throw new IllegalArgumentException("custom/opaque Records are unsupported")
-      case _ => throw new IllegalArgumentException(s"unsupported storage data type: ${d.getClass.getName}")
-    }
-    get(shape(data))
-  }
+  def fromData(data: Data): EntryLayout = get(IntentionType.fromData(data))
 
   /** Resolve a static member, including aggregate members, at generation time. */
   def field(layout: EntryLayout, path: Vector[FieldStep]): (IntentionType, Int, Int) = {
@@ -212,65 +171,29 @@ object EntryLayout {
     case FieldOf.Index(index) => VecElement(index)
   }
 
-  def mask(width: Int): BigInt = { require(width > 0); (BigInt(1) << width) - 1 }
+  def mask(width: Int): BigInt = IntentionType.mask(width)
 }
 
-/** Stage consumes these exact capture anchors before calling firtool. */
-private[IntentionModel] final case class IntentionWiringAnnotation(
-  module: String,
-  wires: Vector[String]
-) extends NoTargetAnnotation with Unserializable
-
+/** Serializable FIRRTL annotation matching CIRCT's overflow binding for Storage camRead. */
 private[IntentionModel] final case class IntentionOverflowAnnotation(
   target: ReferenceTarget, storage: Long, op: Int
 ) extends SingleTargetAnnotation[ReferenceTarget] {
   def duplicate(target: ReferenceTarget): IntentionOverflowAnnotation = copy(target = target)
 }
 
-private[IntentionModel] final case class IntentionCompilationAnnotation(
-  session: IntentionIRSession, build: java.nio.file.Path, mode: IntentionReadBridgeMode
-) extends NoTargetAnnotation with Unserializable
-
-private[IntentionModel] final case class IntentionPendingIRAnnotation(finish: () => Unit)
-  extends NoTargetAnnotation with Unserializable
-
-/** Explicit per-elaboration ownership: IDs restart in a new session. */
-final class IntentionIRSession {
-  private var nextId = 0L
-  private val artifacts = ArrayBuffer.empty[IntentionIR]
-  private var nextFunctionId = 0L
-  private val functionArtifacts = ArrayBuffer.empty[IntentionFunction]
-  private[IntentionModel] def allocateFunction(): FunctionId = {
-    val id = FunctionId(nextFunctionId)
-    nextFunctionId = Math.addExact(nextFunctionId, 1L)
-    id
-  }
-  private[IntentionModel] def recordFunction(f: IntentionFunction): Unit = {
-    require(!functionArtifacts.exists(_.id == f.id), "duplicate function ID")
-    functionArtifacts += f
-  }
-  def functions: Vector[IntentionFunction] = functionArtifacts.toVector
-  private[IntentionModel] def allocate(): IntentionId = {
-    val id = IntentionId(nextId)
-    nextId = Math.addExact(nextId, 1L)
-    id
-  }
-  private[IntentionModel] def record(ir: IntentionIR): Unit = {
-    require(!artifacts.exists(_.id == ir.id), "duplicate storage instance ID")
-    artifacts += ir
-  }
-  def models: Vector[IntentionIR] = artifacts.toVector
-}
-
 private[IntentionModel] final case class IntentionWritePort(
   guard: ValueId, index: ValueId, value: ValueId
 )
+
+private[IntentionModel] object IntentionIRBuilder {
+  final case class Captured(id: ValueId, data: Data, tpe: IntentionType, read: Option[OpId])
+}
 
 /** Data identities live only here and are released after Stage sealing. */
 final class IntentionIRBuilder(
   val id: IntentionId, val entries: Int, val layout: EntryLayout, val initial: InitialState
 ) {
-  private final case class Captured(id: ValueId, data: Data, tpe: IntentionType, read: Option[OpId])
+  import IntentionIRBuilder.Captured
   private val captured = ArrayBuffer.empty[Captured]
   private val ops = ArrayBuffer.empty[IntentionOperation]
   private val functionIds = ArrayBuffer.empty[FunctionId]
@@ -278,14 +201,13 @@ final class IntentionIRBuilder(
   private[IntentionModel] def function[T <: Data, R <: Data](
     makeInput: () => T, makeParams: Vector[() => Data],
     callback: (T, Vector[Data]) => R, normalize: Option[() => R], source: SourceLoc
-  )(implicit session: IntentionIRSession): (FunctionId, R) = {
+  )(implicit session: IntentionSession): (FunctionId, R) = {
     open()
-    val fid = session.allocateFunction()
-    val module = chisel3.Module(new IntentionFunctionModule(fid, makeInput, makeParams,
-      callback, normalize, source, session))
-    module.arguments.foreach(argument => argument := 0.U.asTypeOf(argument))
+    val (fid, resultType) = IntentionFunction.capture(
+      makeInput, makeParams, callback, normalize, source, namePrefix = "StorageFunction"
+    )
     functionIds += fid
-    (fid, module.resultType)
+    (fid, resultType)
   }
   private var closed = false
   private var sealedIR: Option[IntentionIR] = None
@@ -388,53 +310,5 @@ final class IntentionIRBuilder(
     ops.clear()
     functionIds.clear()
     ir
-  }
-}
-
-/** Lift only explicitly annotated capture declarations, preserving guarded connects.
-  * This runs on elaborated FIRRTL, before CIRCT; it never recognizes storage patterns.
-  */
-class IntentionCapturePhase extends Phase {
-  import firrtl.ir.{UIntType => FirrtlUIntType, _}
-  import xiangshan.transforms.Helpers._
-
-  override def prerequisites = Seq(Dependency[chisel3.stage.phases.Convert])
-  override def optionalPrerequisiteOf = Seq(Dependency[circt.stage.phases.CIRCT])
-  override def invalidates(a: Phase): Boolean = false
-
-  override def transform(annotations: AnnotationSeq): AnnotationSeq = {
-    val wiring = annotations.collect { case a: IntentionWiringAnnotation => a }
-    if (wiring.isEmpty) return annotations
-    val byModule = wiring.groupBy(_.module)
-    val circuits = annotations.collect { case c: FirrtlCircuitAnnotation => c }
-    require(circuits.size == 1, "storage capture requires one elaborated circuit")
-    val seen = scala.collection.mutable.Set.empty[String]
-    def module(m: DefModule): DefModule = m match {
-      case mod: Module if byModule.contains(mod.name) =>
-        seen += mod.name
-        val captures = byModule(mod.name)
-        val wires = captures.flatMap(_.wires).toSet
-        val declarations = scala.collection.mutable.ArrayBuffer.empty[Statement]
-        val foundWires = scala.collection.mutable.Set.empty[String]
-        def lift(s: Statement): Statement = s match {
-          case w: DefWire if wires(w.name) =>
-            require(w.tpe.isInstanceOf[FirrtlUIntType], "storage capture wires must be packed UInt")
-            declarations += w; foundWires += w.name; EmptyStmt
-          case other => other.mapStmt(lift)
-        }
-        val body = lift(mod.body)
-        require(foundWires.toSet == wires, "missing storage capture anchors")
-        val defaults = foundWires.toVector.sorted.map(name =>
-          Connect(NoInfo, Reference(name), UIntLiteral(0, IntWidth(1))))
-        mod.copy(body = Block(declarations.toVector ++ defaults ++ Vector(body)))
-      case other => other
-    }
-    val updated = circuits.head.copy(circuit = circuits.head.circuit.mapModule(module))
-    require(seen.toSet == byModule.keySet, "unresolved storage module anchor")
-    annotations.flatMap {
-      case _: FirrtlCircuitAnnotation => Seq(updated)
-      case _: IntentionWiringAnnotation => Seq.empty
-      case other => Seq(other)
-    }
   }
 }

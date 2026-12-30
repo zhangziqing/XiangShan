@@ -38,11 +38,8 @@ object IntentionIRMLIR {
   private def signal(ref: SignalRef): String =
     s"{target = ${quote(ref.target)}, type = ${dataType(ref.tpe)}}"
 
-  def encode(models: Vector[IntentionIR], sourceDirectory: Path): String = {
-    require(models.map(_.id).distinct.size == models.size, "duplicate Storage identity")
-    Files.createDirectories(sourceDirectory)
-    "module {\n" + models.sortBy(_.id.value).map { ir =>
-      IntentionIR.validateForExport(ir)
+  def encodeOne(ir: IntentionIR, sourceDirectory: Path): String = {
+      Files.createDirectories(sourceDirectory)
       val values = ir.values.map(v => v.id -> v).toMap
       val lines = scala.collection.mutable.ArrayBuffer.empty[String]
       ir.functions.foreach { function =>
@@ -55,8 +52,8 @@ object IntentionIRMLIR {
           attribute("sym_name", quote(s"function_${function.id.value}")),
           attribute("id", integer(function.id.value)),
           attribute("module_name", quote(function.module)),
-          attribute("inputs", array(function.inputs.map(l => dataType(l.`type`)))),
-          attribute("output", dataType(function.output.`type`)),
+          attribute("inputs", array(function.inputs.map(dataType(_)))),
+          attribute("output", dataType(function.output)),
           attribute("source_file", quote(file.toAbsolutePath.toString)))
         lines += s"    \"intention.function\"() ({^bb0:}) {${attrs.mkString(", ")}} : () -> () ${location(function.source)}"
       }
@@ -144,6 +141,14 @@ object IntentionIRMLIR {
         attribute("initial", array(initial))) ++ ir.instancePath.map(p => attribute("instance_path", quote(p)))
       "  \"intention.storage\"() ({\n" + lines.mkString("\n") +
         s"\n  }) {${attrs.mkString(", ")}} : () -> ()\n"
+  }
+
+  def encode(models: Vector[IntentionIR], sourceDirectory: Path): String = {
+    require(models.map(_.id).distinct.size == models.size, "duplicate Storage identity")
+    Files.createDirectories(sourceDirectory)
+    "module {\n" + models.sortBy(_.id.value).map { ir =>
+      IntentionIR.validateForExport(ir)
+      encodeOne(ir, sourceDirectory)
     }.mkString + "}\n"
   }
 

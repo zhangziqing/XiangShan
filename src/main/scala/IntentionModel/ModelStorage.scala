@@ -23,7 +23,7 @@ class ModelStorage[T <: Data](
   gen: T, entries: Int, initContents: Option[Seq[T]] = None,
   readBridge: IntentionReadBridgeMode = IntentionReadBridgeMode.PerRead
 )(
-  implicit session: IntentionIRSession
+  implicit session: IntentionSession
 ) extends Storage[T](entries) {
   private val owner = Module.currentModule match {
     case Some(module: IntentionCallback) => module
@@ -42,14 +42,7 @@ class ModelStorage[T <: Data](
   private val builder = new IntentionIRBuilder(session.allocate(), entries, layout, initial)
   private val wires = ArrayBuffer.empty[UInt]
 
-  private def source: SourceLoc = {
-    val frame = Thread.currentThread().getStackTrace.find { f =>
-      val name = f.getClassName
-      f.getLineNumber > 0 && f.getFileName != null && f.getFileName != "ModelStorage.scala" &&
-        !Seq("java.", "scala.", "chisel3.").exists(name.startsWith)
-    }.getOrElse(throw new IllegalArgumentException("Storage operation has no source location"))
-    SourceLoc(frame.getFileName, frame.getLineNumber)
-  }
+  private def source: SourceLoc = SourceLoc.capture(Set("ModelStorage.scala"))
   private def context(): Unit = {
     require(Module.currentModule.contains(owner), "ModelStorage operations must remain in their owning module")
     require(Module.clock eq clock, "ModelStorage does not support per-operation clock overrides")
@@ -250,10 +243,10 @@ class ModelStorage[T <: Data](
   owner.registerIntentionCallback(() => {
     builder.closeCapture()
     annotate(new ChiselAnnotation {
-      def toFirrtl: Annotation = IntentionWiringAnnotation(owner.name, wires.map(_.toTarget.ref).toVector)
+      def toFirrtl: Annotation = IntentionWiringAnnotation(owner.name, wires.map(_.toTarget.ref).toVector, Some(session))
     })
     annotate(new ChiselAnnotation {
-      def toFirrtl: Annotation = IntentionPendingIRAnnotation(() => {
+      def toFirrtl: Annotation = IntentionPendingCaptureAnnotation(session, () => {
         val ir = builder.seal(owner.toAbsoluteTarget.serialize,
           SignalRef(clock.toAbsoluteTarget.serialize, UIntType(1)),
           ResetSpec(SignalRef(reset.toAbsoluteTarget.serialize, UIntType(1)),
@@ -312,21 +305,24 @@ object IntentionModelStage {
         Array("--target", "systemverilog", "--target-dir", build.toString),
         Seq(ChiselGeneratorAnnotation(generator), FirtoolOption("--split-verilog"),
           FirtoolOption(s"-o=${build.resolve("rtl")}")) ++ compilation(session, build, backend))
-      session.models
+      session.entriesOf[IntentionIR]
     }
   }
 
-  def compilation(session: IntentionIRSession, build: Path, backend: IntentionBackend): Seq[Annotation] =
+  def compilation(session: IntentionSession, build: Path, backend: IntentionBackend): Seq[Annotation] =
     backend match {
       case IntentionBackend.RTL => Seq.empty
-      case IntentionBackend.CoSim(mode) => Seq(IntentionCompilationAnnotation(session, build, mode))
+      case IntentionBackend.CoSim(mode) =>
+        if (mode == IntentionReadBridgeMode.PerStorage)
+          session.addFirtoolOption(FirtoolOption("--intention-batch-reads"))
+        Seq(IntentionCompilationAnnotation(session, build))
     }
 
   /** Called around the complete stage pipeline so conversion seals the same
     * session that allocated all nested storage instances.
     */
-  def withBackend[A](option: IntentionBackendAnnotation, build: Path)(generate: IntentionIRSession => A): A = {
-    val session = new IntentionIRSession
+  def withBackend[A](option: IntentionBackendAnnotation, build: Path)(generate: IntentionSession => A): A = {
+    val session = new IntentionSession
     val implementation = option.backend match {
       case IntentionBackend.RTL => Storage.RTL
       case IntentionBackend.CoSim(readBridge) =>
