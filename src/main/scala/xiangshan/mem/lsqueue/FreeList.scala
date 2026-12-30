@@ -19,14 +19,13 @@ import org.chipsalliance.cde.config.Parameters
 import chisel3._
 import chisel3.util._
 import utils._
-import utils.QueueModel.{IntentionCallback, Storage}
+import utils.QueueModel.Storage
 import utility._
 import xiangshan._
 
 class FreeList(
   size: Int, allocWidth: Int, freeWidth: Int, enablePreAlloc: Boolean = false, moduleName: String = ""
 )(implicit p: Parameters) extends XSModule
-  with IntentionCallback
   with HasCircularQueuePtrHelper
   with HasPerfEvents
 {

@@ -3,14 +3,14 @@ package IntentionModel
 
 import chisel3.Data._
 import chisel3._
-import chisel3.experimental.{annotate, ChiselAnnotation}
-import chisel3.stage.ChiselGeneratorAnnotation
+import chisel3.experimental.{annotate, ChiselAnnotation, ChiselMultiAnnotation}
 import circt.stage.FirtoolOption
-import firrtl.annotations.{Annotation, NoTargetAnnotation}
-import firrtl.options.{HasShellOptions, ShellOption, Unserializable}
+import firrtl.AnnotationSeq
+import firrtl.annotations.Annotation
+import firrtl.options.{HasShellOptions, ShellOption}
 import java.nio.file.Path
 import scala.collection.mutable.ArrayBuffer
-import utils.QueueModel.{FieldOf, IntentionCallback, Storage, IntentionFunctionCapture}
+import utils.QueueModel.{FieldOf, Storage, IntentionFunctionCapture}
 
 /** Software implementation selected by the generation scope for Storage calls.
   * Bool and AsyncReset inputs are both sampled at the storage clock's rising edge.
@@ -21,13 +21,13 @@ import utils.QueueModel.{FieldOf, IntentionCallback, Storage, IntentionFunctionC
   */
 class ModelStorage[T <: Data](
   gen: T, entries: Int, initContents: Option[Seq[T]] = None,
-  readBridge: IntentionReadBridgeMode = IntentionReadBridgeMode.PerRead
+  readBridge: StorageReadBridgeMode = StorageReadBridgeMode.PerRead
 )(
-  implicit session: IntentionIRSession
+  implicit session: IntentionSession
 ) extends Storage[T](entries) {
   private val owner = Module.currentModule match {
-    case Some(module: IntentionCallback) => module
-    case _ => throw new IllegalArgumentException("ModelStorage requires an IntentionCallback module")
+    case Some(module: Module) => module
+    case _ => throw new IllegalArgumentException("ModelStorage requires a clocked Module")
   }
   private val clock = Module.clock
   private val reset = Module.reset
@@ -39,17 +39,11 @@ class ModelStorage[T <: Data](
       require(values.size == entries, "initial contents must describe every entry")
       chisel3.IntentionLiteral.initial(values, layout)
   }
-  private val builder = new IntentionIRBuilder(session.allocate(), entries, layout, initial)
+  private val builder = new StorageIRBuilder(session.allocate(), entries, layout, initial)
   private val wires = ArrayBuffer.empty[UInt]
+  StorageBackend.firtoolOptions(readBridge).foreach(session.addFirtoolOption)
 
-  private def source: SourceLoc = {
-    val frame = Thread.currentThread().getStackTrace.find { f =>
-      val name = f.getClassName
-      f.getLineNumber > 0 && f.getFileName != null && f.getFileName != "ModelStorage.scala" &&
-        !Seq("java.", "scala.", "chisel3.").exists(name.startsWith)
-    }.getOrElse(throw new IllegalArgumentException("Storage operation has no source location"))
-    SourceLoc(frame.getFileName, frame.getLineNumber)
-  }
+  private def source: SourceLoc = SourceLoc.capture(Set("ModelStorage.scala"))
   private def context(): Unit = {
     require(Module.currentModule.contains(owner), "ModelStorage operations must remain in their owning module")
     require(Module.clock eq clock, "ModelStorage does not support per-operation clock overrides")
@@ -247,94 +241,102 @@ class ModelStorage[T <: Data](
   override final def camWrite[P, D <: Data](f: (T, P) => Bool, param: P, field: FieldOf[T, D], content: D): Unit =
     recordCamWrite(f, param, field.select(gen.cloneType), content, Some(EntryLayout.path(field.path)), source)
 
-  owner.registerIntentionCallback(() => {
-    builder.closeCapture()
-    annotate(new ChiselAnnotation {
-      def toFirrtl: Annotation = IntentionWiringAnnotation(owner.name, wires.map(_.toTarget.ref).toVector)
-    })
-    annotate(new ChiselAnnotation {
-      def toFirrtl: Annotation = IntentionPendingIRAnnotation(() => {
-        val ir = builder.seal(owner.toAbsoluteTarget.serialize,
+  annotate(new ChiselMultiAnnotation {
+    def toFirrtl: Seq[Annotation] = {
+      builder.closeCapture()
+      val wiring =
+        if (wires.nonEmpty)
+          Seq(IntentionWiringAnnotation(owner.name, wires.map(_.toTarget.ref).toVector, Some(session)))
+        else Seq.empty
+      val pending = IntentionPendingCaptureAnnotation(session, () => {
+        val ir = builder.seal(
+          owner.toAbsoluteTarget.serialize,
           SignalRef(clock.toAbsoluteTarget.serialize, UIntType(1)),
-          ResetSpec(SignalRef(reset.toAbsoluteTarget.serialize, UIntType(1)),
-            synchronous = true, activeHigh = true),
-          data => SignalRef(data.toAbsoluteTarget.serialize, UIntType(data.getWidth)), session.functions)
+          ResetSpec(
+            SignalRef(reset.toAbsoluteTarget.serialize, UIntType(1)),
+            synchronous = true,
+            activeHigh = true
+          ),
+          data => SignalRef(data.toAbsoluteTarget.serialize, UIntType(data.getWidth)),
+          session.functions
+        )
         session.record(ir)
       })
-    })
+      wiring :+ pending
+    }
   })
 }
 
-sealed trait IntentionReadBridgeMode
-object IntentionReadBridgeMode {
-  case object PerRead extends IntentionReadBridgeMode
-  case object PerStorage extends IntentionReadBridgeMode
+sealed trait StorageReadBridgeMode
+object StorageReadBridgeMode {
+  case object PerRead extends StorageReadBridgeMode
+  case object PerStorage extends StorageReadBridgeMode
 }
 
-sealed trait IntentionBackend
-object IntentionBackend {
-  case object RTL extends IntentionBackend
+sealed trait StorageBackend
+object StorageBackend {
+  case object RTL extends StorageBackend
   /** Clock-sampled reset semantics; accepts Bool and AsyncReset source signals. */
-  final case class CoSim(readBridge: IntentionReadBridgeMode = IntentionReadBridgeMode.PerRead) extends IntentionBackend
+  final case class CoSim(readBridge: StorageReadBridgeMode = StorageReadBridgeMode.PerRead) extends StorageBackend
 
-  def parse(value: String): IntentionBackend = value match {
+  def parse(value: String): StorageBackend = value match {
     case "rtl" => RTL
     case "cosim" => CoSim()
     case _ => throw new IllegalArgumentException("Storage backend must be rtl or cosim")
   }
+
+  private[IntentionModel] def firtoolOptions(mode: StorageReadBridgeMode): Seq[FirtoolOption] =
+    (if (mode == StorageReadBridgeMode.PerStorage) Seq(FirtoolOption("--intention-batch-reads")) else Seq.empty) ++
+      (if (sys.env.get("INTENTION_STORAGE_BITMAPS").contains("0")) Seq(FirtoolOption("--cpp-disable-filter")) else Seq.empty)
 }
 
 /** One option for all Storage declarations in an elaboration. */
-final case class IntentionBackendAnnotation(
-  backend: IntentionBackend
-) extends NoTargetAnnotation with Unserializable
+final case class StorageBackendAnnotation(
+  backend: StorageBackend
+) extends IntentionSessionScopeAnnotation {
+  override def domainKey: String = "storage"
 
-object IntentionBackendAnnotation extends HasShellOptions {
-  val options = Seq(new ShellOption[String](
-    longOption = "storage-backend",
-    toAnnotationSeq = value => Seq(IntentionBackendAnnotation(IntentionBackend.parse(value))),
-    helpText = "Select the backend for every Storage declaration (default: rtl)",
-    helpValueName = Some("rtl|cosim")
-  ))
-}
+  override def enablesCompilation: Boolean = backend != StorageBackend.RTL
 
-object IntentionModelStage {
-  /** Run the stage with the selected Storage backend; firtool emits the C++ artifacts.
-    */
-  def emit(
-    generator: () => RawModule,
-    buildDirectory: Path,
-    backend: IntentionBackend = IntentionBackend.RTL
-  ): Vector[IntentionIR] = {
-    val build = buildDirectory.toAbsolutePath.normalize()
-    withBackend(IntentionBackendAnnotation(backend), build) { session =>
-      (new top.XiangShanStage).execute(
-        Array("--target", "systemverilog", "--target-dir", build.toString),
-        Seq(ChiselGeneratorAnnotation(generator), FirtoolOption("--split-verilog"),
-          FirtoolOption(s"-o=${build.resolve("rtl")}")) ++ compilation(session, build, backend))
-      session.models
-    }
+  override def firtoolOptions: Seq[FirtoolOption] = backend match {
+    case StorageBackend.RTL => Seq.empty
+    case StorageBackend.CoSim(mode) => StorageBackend.firtoolOptions(mode)
   }
 
-  def compilation(session: IntentionIRSession, build: Path, backend: IntentionBackend): Seq[Annotation] =
-    backend match {
-      case IntentionBackend.RTL => Seq.empty
-      case IntentionBackend.CoSim(mode) => Seq(IntentionCompilationAnnotation(session, build, mode))
-    }
-
-  /** Called around the complete stage pipeline so conversion seals the same
-    * session that allocated all nested storage instances.
-    */
-  def withBackend[A](option: IntentionBackendAnnotation, build: Path)(generate: IntentionIRSession => A): A = {
-    val session = new IntentionIRSession
-    val implementation = option.backend match {
-      case IntentionBackend.RTL => Storage.RTL
-      case IntentionBackend.CoSim(readBridge) =>
+  override def withScope[A](session: IntentionSession)(body: => A): A = {
+    val implementation = backend match {
+      case StorageBackend.RTL => Storage.RTL
+      case StorageBackend.CoSim(readBridge) =>
         new Storage.Backend {
           def apply[T <: Data](gen: T, entries: Int, initial: Option[Seq[T]]): Storage[T] =
             new ModelStorage(gen, entries, initial, readBridge)(session)
         }
     }
-    Storage.withBackend(implementation)(generate(session))
+    Storage.withBackend(implementation)(body)
   }
+}
+
+object StorageBackendAnnotation extends HasShellOptions {
+  val options = Seq(new ShellOption[String](
+    longOption = "storage-backend",
+    toAnnotationSeq = value => Seq(StorageBackendAnnotation(StorageBackend.parse(value))),
+    helpText = "Select the backend for every Storage declaration (default: rtl)",
+    helpValueName = Some("rtl|cosim")
+  ))
+}
+
+object StorageModelStage {
+  /** Run the stage with the selected Storage backend; firtool emits the C++ artifacts. */
+  def emit(
+    generator: () => RawModule,
+    buildDirectory: Path,
+    backend: StorageBackend = StorageBackend.RTL,
+    extraAnnotations: AnnotationSeq = Seq.empty
+  ): Vector[StorageIR] =
+    IntentionStage.emit(
+      generator,
+      buildDirectory,
+      scopes = Seq(StorageBackendAnnotation(backend)),
+      extraAnnotations = extraAnnotations
+    ).collect { case ir: StorageIR => ir }
 }

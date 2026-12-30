@@ -81,12 +81,6 @@ abstract class Storage[T <: Data](val entries: Int) {
   ): Seq[A]
 }
 
-/** Module-body completion callbacks for intention capture, preserving reset inference. */
-trait IntentionCallback { this: Module =>
-  final def registerIntentionCallback(finish: () => Unit): Unit =
-    atModuleBodyEnd { finish() }
-}
-
 /** One source-level declaration; the generation scope selects its implementation. */
 object Storage {
   trait Backend {
