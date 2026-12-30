@@ -5,11 +5,7 @@ import chisel3._
 import chisel3.Data._
 import chisel3.experimental.{annotate, ChiselAnnotation}
 import firrtl.annotations.NoTargetAnnotation
-import firrtl.options.{Dependency, Phase, Unserializable}
-import firrtl.stage.FirrtlCircuitAnnotation
-import circt.stage.{FirtoolBinaryPath, FirtoolOption}
-import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.Files
+import firrtl.options.Unserializable
 
 final case class FunctionId(value: Long)
 
@@ -86,45 +82,4 @@ private[IntentionModel] class IntentionFunctionModule[T <: Data, R <: Data](
     def toFirrtl = IntentionFunctionCaptureAnnotation(id, IntentionFunctionModule.this.name, source,
       inputTypes, outputType, session)
   })
-}
-
-/** Capture is complete before this phase; conversion and sealing happen here. */
-class IntentionFunctionPhase extends Phase {
-  override def prerequisites = Seq(Dependency[IntentionCapturePhase])
-  override def optionalPrerequisiteOf = Seq(Dependency[circt.stage.phases.CIRCT])
-  override def invalidates(a: Phase): Boolean = false
-  override def transform(annotations: firrtl.AnnotationSeq): firrtl.AnnotationSeq = {
-    val functions = annotations.collect { case a: IntentionFunctionCaptureAnnotation => a }
-    val circuits = annotations.collect { case a: FirrtlCircuitAnnotation => a.circuit }
-    require(circuits.size == 1, "function capture requires one circuit")
-    val modules = circuits.head.modules.map(m => m.name -> m).toMap
-    functions.foreach { a =>
-      val module = modules(a.module).asInstanceOf[firrtl.ir.Module]
-      val original = firrtl.ir.Circuit(firrtl.ir.NoInfo, Seq(module), module.name).serialize
-      a.session.recordFunction(IntentionFunction(a.id, a.module, a.source,
-        a.inputs, a.output, original))
-    }
-    val sealedAnnotations = annotations.flatMap {
-      case _: IntentionFunctionCaptureAnnotation => Seq.empty
-      case _: IntentionLiftedAnchorsAnnotation => Seq.empty
-      case pending: IntentionPendingCaptureAnnotation => pending.finish(); Seq.empty
-      case other => Seq(other)
-    }
-    sealedAnnotations.flatMap {
-      case IntentionCompilationAnnotation(session, build, _) =>
-        val source = build.toAbsolutePath.resolve("intention-input")
-        val input = source.resolve("capture.mlir")
-        Files.createDirectories(source)
-        Files.write(input, IntentionIRMLIR.encode(session.entriesOf[IntentionIR], source).getBytes(UTF_8))
-        val options = Seq(
-          FirtoolOption(s"--intention-input=$input"),
-          FirtoolOption(s"--intention-cpp-dir=${build.toAbsolutePath.resolve("generated-src/intention")}")) ++
-          session.firtoolOptions ++
-          (if (sys.env.get("INTENTION_STORAGE_BITMAPS").contains("0")) Seq(FirtoolOption("--cpp-disable-filter")) else Seq.empty)
-        val binary = if (sealedAnnotations.exists(_.isInstanceOf[FirtoolBinaryPath])) Seq.empty
-          else Seq(new FirtoolBinaryPath(IntentionFunctionCompiler.binary))
-        options ++ binary
-      case other => Seq(other)
-    }
-  }
 }
